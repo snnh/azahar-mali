@@ -72,6 +72,10 @@ import org.citra.citra_emu.features.settings.model.IntSetting
 import org.citra.citra_emu.features.settings.ui.SettingsActivity
 import org.citra.citra_emu.features.settings.utils.SettingsFile
 import org.citra.citra_emu.model.Game
+import org.citra.citra_emu.utils.AmiiboDatabase.Companion.amiibos
+import org.citra.citra_emu.utils.AmiiboDatabase.Companion.amiibos_series
+import org.citra.citra_emu.utils.AmiiboUsageDatabase
+import org.citra.citra_emu.utils.AmiiboUsageDatabase.Companion.amiibos_usages
 import org.citra.citra_emu.utils.DirectoryInitialization
 import org.citra.citra_emu.utils.DirectoryInitialization.DirectoryInitializationState
 import org.citra.citra_emu.utils.EmulationLifecycleUtil
@@ -126,6 +130,9 @@ class EmulationFragment :
      */
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        AmiiboUsageDatabase.initialize()
+        AmiiboUsageDatabase.initialize2()
 
         // The game should have already been resolved and parsed by the Game Activity and stored in
         // the companion object, but otherwise parse it again
@@ -916,22 +923,73 @@ class EmulationFragment :
             binding.inGameMenu.findViewById(R.id.menu_amiibo)
         )
 
-        popupMenu.menuInflater.inflate(R.menu.menu_amiibo_options, popupMenu.menu)
+        val generate = popupMenu.menu.addSubMenu(0, 0, 0, R.string.amiibo_menu_generate)
+
+        popupMenu.menu.add(0, R.id.menu_emulation_amiibo_load, 0, R.string.menu_emulation_amiibo_load)
+
+        if (hasPrevious) {
+            val previous = popupMenu.menu.add(2, 0, 0, R.string.amiibo_menu_previous)
+            previous.tooltipText = "@previous"
+        }
+
+        val gameList = amiibos_usages[NativeLibrary.getProgramId()]?.sorted()
+        if (gameList != null) {
+            val generateRec = generate.addSubMenu(R.string.amiibo_menu_recommended)
+            val loadRec = popupMenu.menu.addSubMenu(R.string.amiibo_menu_recommended)
+
+            for (i in gameList) {
+                val text = amiibos[i] + "    [" + amiibos_series[i.substring(13, 15)] + "]"
+
+                val genItem = generateRec.add(1, 0, 0, text)
+                genItem.tooltipText = i
+
+                val loadItem = loadRec.add(2, 0, 0, text)
+                loadItem.tooltipText = i
+            }
+        }
+
+        val generateFull = generate.addSubMenu(R.string.amiibo_menu_full_list)
+        val loadFull = popupMenu.menu.addSubMenu(R.string.amiibo_menu_full_list)
+
+        popupMenu.menu.add(0, R.id.menu_emulation_amiibo_remove, 0, R.string.menu_emulation_amiibo_remove)
+
+        for (i in amiibos) {
+            val text = i.value + "    [" + amiibos_series[i.key.substring(13, 15)] + "]"
+
+            val genItem = generateFull.add(1, 0, 0, text)
+            genItem.tooltipText = i.key
+
+            val loadItem = loadFull.add(2, 0, 0, text)
+            loadItem.tooltipText = i.key
+        }
 
         popupMenu.setOnMenuItemClickListener {
             when (it.itemId) {
                 R.id.menu_emulation_amiibo_load -> {
                     emulationActivity.openAmiiboFileLauncher.launch(false)
-                    true
                 }
 
                 R.id.menu_emulation_amiibo_remove -> {
                     NativeLibrary.removeAmiibo()
-                    true
                 }
 
-                else -> true
+                else -> when (it.groupId) {
+                    1 -> {
+                        val rand = (1000..9999).random()
+                        val name = "${amiibos[it.tooltipText]} [$rand]"
+
+                        emulationActivity.amiiboId = "${it.tooltipText}"
+                        emulationActivity.amiiboSaver.launch(name)
+                    }
+
+                    2 -> {
+                        val ret = NativeLibrary.loadAmiibo("${it.tooltipText}")
+                        if (ret) hasPrevious = true
+                    }
+                }
             }
+
+            true
         }
 
         popupMenu.show()
@@ -1814,5 +1872,6 @@ class EmulationFragment :
 
     companion object {
         private val perfStatsUpdateHandler = Handler(Looper.myLooper()!!)
+        private var hasPrevious = false
     }
 }

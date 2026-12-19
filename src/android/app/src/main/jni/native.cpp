@@ -45,6 +45,7 @@
 #include "core/hle/service/nfc/nfc.h"
 #include "core/hw/unique_data.h"
 #include "core/loader/loader.h"
+#include "core/loader/ncch.h"
 #include "core/savestate.h"
 #include "core/system_titles.h"
 #include "jni/android_common/android_common.h"
@@ -1073,6 +1074,20 @@ void Java_org_citra_citra_1emu_NativeLibrary_reloadCameraDevices([[maybe_unused]
     }
 }
 
+jobject Java_org_citra_citra_1emu_NativeLibrary_downloadTitleFromNus([[maybe_unused]] JNIEnv* env,
+                                                                     [[maybe_unused]] jobject obj,
+                                                                     jlong title) {
+    const auto title_id = static_cast<u64>(title);
+    const Service::AM::InstallStatus status = Service::AM::InstallFromNus(title_id);
+    return IDCache::GetJavaCiaInstallStatus(status);
+}
+
+jboolean Java_org_citra_citra_1emu_NativeLibrary_makeAmiibo(JNIEnv* env,
+                                                            [[maybe_unused]] jobject obj,
+                                                            jstring id, jstring filepath) {
+    return Service::NFC::makeAmiiboFile(GetJString(env, id), GetJString(env, filepath));
+}
+
 jboolean Java_org_citra_citra_1emu_NativeLibrary_loadAmiibo(JNIEnv* env,
                                                             [[maybe_unused]] jobject obj,
                                                             jstring j_file) {
@@ -1085,6 +1100,23 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_loadAmiibo(JNIEnv* env,
     }
 
     return static_cast<jboolean>(nfc->LoadAmiibo(filepath));
+}
+
+jboolean Java_org_citra_citra_1emu_NativeLibrary_registerCci(JNIEnv* env,
+                                                                [[maybe_unused]] jobject obj,
+                                                                jstring j_file) {
+    const std::string filepath = GetJString(env, j_file);
+    return static_cast<jboolean>(Service::AM::getGlobalCciHandler()->RegisterCci(filepath));
+}
+
+jstring Java_org_citra_citra_1emu_NativeLibrary_getProgramId([[maybe_unused]] JNIEnv* env,
+                                                             [[maybe_unused]] jobject obj) {
+    return ToJString(env, Loader::getProgramId());
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_resetProgramId([[maybe_unused]] JNIEnv* env,
+                                                             [[maybe_unused]] jobject obj) {
+    Loader::resetProgramId();
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_removeAmiibo([[maybe_unused]] JNIEnv* env,

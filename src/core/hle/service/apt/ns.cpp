@@ -16,7 +16,7 @@ std::shared_ptr<Kernel::Process> LaunchTitle(Core::System& system, FS::MediaType
     if (media_type == FS::MediaType::GameCard) {
         path = system.GetCartridge();
     } else {
-        path = AM::GetTitleContentPath(media_type, title_id);
+        path = AM::GetTitleContentPath(media_type, title_id, 0, false, true);
     }
 
     auto loader = Loader::GetLoader(path);
@@ -74,16 +74,15 @@ void RebootToTitle(Core::System& system, FS::MediaType media_type, u64 title_id,
     if (media_type == FS::MediaType::GameCard) {
         new_path = system.GetCartridge();
     } else {
-        new_path = AM::GetTitleContentPath(media_type, title_id);
+        new_path = AM::GetTitleContentPath(media_type, title_id, 0, false, true);
     }
 
-    if (new_path.empty() || !FileUtil::Exists(new_path)) {
+    if (new_path.empty()) {
         // TODO: This can happen if the requested title is not installed. Need a way to find
         // non-installed titles in the game list.
         LOG_CRITICAL(Service_APT,
-                     "Failed to find title '{}' to jump to, resetting current title instead.",
-                     new_path);
-        new_path.clear();
+                     "Failed to find title '{:016X}' to jump to, resetting current title instead.",
+                     title_id);
     }
 
     std::optional<u8> mem_mode_u8;

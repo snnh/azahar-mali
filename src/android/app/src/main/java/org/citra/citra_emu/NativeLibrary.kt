@@ -240,6 +240,8 @@ object NativeLibrary {
 
     external fun uninstallSystemFiles(old3DS: Boolean)
 
+    external fun downloadTitleFromNus(title: Long): InstallStatus
+
     external fun isFullConsoleLinked(): Boolean
 
     external fun unlinkConsole()
@@ -653,9 +655,17 @@ object NativeLibrary {
     // Notifies that the activity is now in foreground and camera devices can now be reloaded
     external fun reloadCameraDevices()
 
+    external fun makeAmiibo(id: String?, filepath: String?): Boolean
+
     external fun loadAmiibo(path: String?): Boolean
 
+    external fun registerCci(path: String?): Boolean
+
     external fun removeAmiibo()
+
+    external fun getProgramId(): String
+
+    external fun resetProgramId()
 
     const val SAVESTATE_SLOT_COUNT = 11
     const val QUICKSAVE_SLOT = 0

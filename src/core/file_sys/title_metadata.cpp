@@ -39,6 +39,15 @@ Loader::ResultStatus TitleMetadata::LoadResult() const {
     return load_result.value_or(Loader::ResultStatus::Error);
 }
 
+void TitleMetadata::Init() {
+    tmd_body = {};
+    tmd_chunks.clear();
+    tmd_body.content_count = 1;
+    tmd_body.boot_content = 0;
+    tmd_chunks.emplace_back();
+    load_result = Loader::ResultStatus::Success;
+}
+
 Loader::ResultStatus TitleMetadata::Load(std::span<const u8> file_data, std::size_t offset) {
     if (offset > file_data.size()) {
         load_result = Loader::ResultStatus::Error;

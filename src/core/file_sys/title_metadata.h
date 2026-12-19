@@ -134,6 +134,10 @@ public:
     /// Result of the last Load, Error if nothing was loaded.
     Loader::ResultStatus LoadResult() const;
 
+    /// Creates a minimal in-memory single-content TMD for titles served directly from a CCI/3DS
+    /// file without an installed TMD.
+    void Init();
+
 private:
     Body tmd_body;
     u32_be signature_type;

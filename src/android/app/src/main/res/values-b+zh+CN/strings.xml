@@ -121,6 +121,21 @@
     <string name="turbo_disabled_toast">加速已禁用</string>
     <!-- System files strings -->
     <string name="setup_system_files">系统文件</string>
+    <string name="system_files_download">下载系统文件</string>
+    <string name="system_files_description">下载系统文件以获取 Mii 文件、启动 HOME 菜单等</string>
+    <string name="download_system_files">下载系统文件</string>
+    <string name="download">下载</string>
+    <string name="keys_missing">Azahar 缺少用于下载系统文件的密钥。</string>
+    <string name="how_to_get_keys"><![CDATA[<a href="https://web.archive.org/web/20240304203412/https://citra-emu.org/wiki/aes-keys/">如何获取密钥？</a>]]></string>
+    <string name="downloading_files">正在下载文件…</string>
+    <string name="downloading_files_description">请勿关闭应用。</string>
+    <string name="download_failed">下载失败</string>
+    <string name="download_failed_description">请确保已连接到互联网，然后重试。</string>
+    <string name="download_success">下载完成！</string>
+    <string name="download_cancelled">下载已取消</string>
+    <string name="download_cancelled_description">请重新开始下载，以免系统文件不完整导致问题。</string>
+    <string name="home_menu_warning">系统文件警告</string>
+    <string name="home_menu_warning_description">由于 Android 的存储访问框架在访问 Azahar 文件时速度较慢，下载多个版本的系统文件会显著拖慢应用、即时存档和应用列表的加载速度。请仅下载您所需的文件，以避免加载速度出现问题。</string>
     <string name="setup_system_files_description">执行系统文件操作，如安装系统文件或启动 HOME 菜单</string>
     <string name="setup_tool_connect">连接到 Artic 设置工具</string>
     <string name="setup_system_files_preamble"><![CDATA[Azahar 需要来自真实掌机的独有数据和固件文件才能使用其部分功能。此类文件和数据可通过 <a href=https://github.com/azahar-emu/ArticSetupTool>Azahar Artic 设置工具</a>进行设置。<br>注意：<ul><li><b>此操作会将掌机独有数据安装到 Azahar，执行设置过程后请勿共享您的用户或 nand 文件夹！</b></li><li>在执行设置过程时，Azahar 将关联到运行设置工具的掌机。您可以随时从模拟器配置菜单的“系统”选项卡中取消关联掌机。</li><li>设置系统文件后，请勿同时使用 Azahar 和 3DS 掌机联网，因为这可能会导致问题。</li><li>新 3DS 设置需要先进行老 3DS 设置才能运作（建议两种设置模式都执行）。</li><li>无论运行设置工具的掌机型号如何，两种设置模式均可运作。</li></ul>]]></string>
@@ -444,6 +459,12 @@
     <string name="menu_emulation_amiibo">Amiibo</string>
     <string name="menu_emulation_amiibo_load">加载</string>
     <string name="menu_emulation_amiibo_remove">移除</string>
+    <string name="amiibo_menu_generate">生成文件</string>
+    <string name="amiibo_menu_previous">上一个 Amiibo</string>
+    <string name="amiibo_menu_recommended">推荐</string>
+    <string name="amiibo_menu_full_list">完整列表</string>
+    <string name="amiibo_generate_success">已生成 Amiibo 文件</string>
+    <string name="amiibo_generate_failure">生成 Amiibo 文件失败</string>
     <string name="select_amiibo">选择 Amiibo 文件</string>
     <string name="amiibo_load_error">加载 Amiibo 时出错</string>
     <string name="amiibo_load_error_message">加载该 Amiibo 文件时，发生了一个错误。请检查文件是否完整无错误。</string>

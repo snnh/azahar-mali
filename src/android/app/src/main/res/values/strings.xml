@@ -192,6 +192,21 @@
 
     <!-- System files strings -->
     <string name="setup_system_files">System Files</string>
+    <string name="system_files_download">Download System Files</string>
+    <string name="system_files_description">Download system files to get Mii files, boot the HOME menu, and more</string>
+    <string name="download_system_files">Download System Files</string>
+    <string name="download">Download</string>
+    <string name="keys_missing">Azahar is missing keys to download system files.</string>
+    <string name="how_to_get_keys"><![CDATA[<a href="https://web.archive.org/web/20240304203412/https://citra-emu.org/wiki/aes-keys/">How to get keys?</a>]]></string>
+    <string name="downloading_files">Downloading Files…</string>
+    <string name="downloading_files_description">Please do not close the app.</string>
+    <string name="download_failed">Download Failed</string>
+    <string name="download_failed_description">Please make sure you are connected to the internet and try again.</string>
+    <string name="download_success">Download Complete!</string>
+    <string name="download_cancelled">Download Cancelled</string>
+    <string name="download_cancelled_description">Please restart the download to prevent issues with having incomplete system files.</string>
+    <string name="home_menu_warning">System Files Warning</string>
+    <string name="home_menu_warning_description">Due to how slow Android\'s storage access framework is for accessing Azahar\'s files, downloading multiple versions of system files can dramatically slow down loading for applications, save states, and the Applications list. Only download the files that you require to avoid any issues with loading speeds.</string>
     <string name="setup_system_files_description">Perform system file operations such as installing system files or booting the Home Menu</string>
     <string name="setup_tool_connect">Connect to Artic Setup Tool</string>
     <string name="setup_system_files_preamble"><![CDATA[Azahar needs console unique data and firmware files from a real console to be able to use some of its features. Such files and data can be set up with the <a href=https://github.com/azahar-emu/ArticSetupTool>Azahar Artic Setup Tool</a>.<br>Notes:<ul><li><b>This operation will install console unique data to Azahar, do not share your user or nand folders after performing the setup process!</b></li><li>While doing the setup process, Azahar will link to the console running the setup tool. You can unlink the console later from the System Files tab in the emulator options menu.</li><li>Do not go online with both Azahar and your 3DS console at the same time after setting up system files, as this could cause issues.</li><li>Old 3DS setup is needed for the New 3DS setup to work (setting up both is recommended).</li><li>Both setup modes will work regardless of the model of the console running the setup tool.</li></ul>]]></string>
@@ -607,6 +622,12 @@
     <string name="menu_emulation_amiibo">Amiibo</string>
     <string name="menu_emulation_amiibo_load">Load</string>
     <string name="menu_emulation_amiibo_remove">Remove</string>
+    <string name="amiibo_menu_generate">Generate File</string>
+    <string name="amiibo_menu_previous">Previous Amiibo</string>
+    <string name="amiibo_menu_recommended">Recommended</string>
+    <string name="amiibo_menu_full_list">Full List</string>
+    <string name="amiibo_generate_success">Amiibo file generated</string>
+    <string name="amiibo_generate_failure">Failed to generate Amiibo file</string>
     <string name="application_settings">Per-Application Settings</string>
     <string name="global_settings">Global Settings</string>
     <string name="use_global">Customized: Long-press to reset to global</string>

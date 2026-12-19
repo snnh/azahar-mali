@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <cryptopp/aes.h>
 #include <cryptopp/modes.h>
@@ -665,14 +666,14 @@ void CIAFile::PrepareContentPaths(Service::FS::MediaType media_type,
     // Create any other .app folders which may not exist yet
     std::string app_folder;
     auto main_content_path = GetTitleContentPath(
-        media_type, tmd.GetTitleID(), FileSys::TMDContentIndex::Main, prepared.is_update);
+        media_type, tmd.GetTitleID(), FileSys::TMDContentIndex::Main, prepared.is_update, false);
     Common::SplitPath(main_content_path, &app_folder, nullptr, nullptr);
     FileUtil::CreateFullPath(app_folder);
 
     prepared.content_paths.clear();
     for (std::size_t i = 0; i < tmd.GetContentCount(); i++) {
         prepared.content_paths.emplace_back(
-            GetTitleContentPath(media_type, tmd.GetTitleID(), i, prepared.is_update));
+            GetTitleContentPath(media_type, tmd.GetTitleID(), i, prepared.is_update, false));
     }
 }
 
@@ -1189,7 +1190,7 @@ bool CIAFile::Close() {
             if (abort) {
                 break;
             }
-            FileUtil::Delete(GetTitleContentPath(media_type, old_tmd.GetTitleID(), old_index));
+            FileUtil::Delete(GetTitleContentPath(media_type, old_tmd.GetTitleID(), old_index, false, false));
         }
 
         FileUtil::Delete(old_tmd_path);
@@ -1356,11 +1357,18 @@ void ContentFile::Cancel(FS::MediaType media_type, u64 title_id) {
     if (!IsInstallableMediaType(media_type)) {
         return;
     }
-    auto path = GetTitleContentPath(media_type, title_id, index, true);
+    auto path = GetTitleContentPath(media_type, title_id, index, true, false);
     FileUtil::Delete(path);
 }
 
 BundleCIAHandler::BundleCIAHandler() = default;
+
+static std::map<std::string, bool> registered_cci_files;
+static CciHandler global_cci_handler;
+
+CciHandler* getGlobalCciHandler() {
+    return &global_cci_handler;
+}
 
 bool BundleCIAHandler::RegisterBundle(const std::string& filename) {
     auto tar = FileUtil::TarArchive(filename);
@@ -1474,6 +1482,78 @@ std::unique_ptr<FileUtil::IOFileBase> BundleCIAHandler::OpenContentFile(u64 titl
             Service::AM::GetTitleMediaType(title_id) == mediatype &&
             content_index < c.GetTitleMetadata().GetContentCount()) {
             return c.GetContentFile(content_index);
+        }
+    }
+    return std::make_unique<FileUtil::NullIOFile>();
+}
+
+CciHandler::CciHandler() = default;
+
+bool CciHandler::RegisterCci(const std::string& filename) {
+    if (registered_cci_files[filename]) {
+        return true;
+    }
+
+    FileSys::NCCHContainer ncch;
+    ncch.OpenFile(filename);
+    u64 title_id = 0;
+    if (ncch.ReadProgramId(title_id) != Loader::ResultStatus::Success) {
+        return false;
+    }
+
+    for (const auto& container : cci_containers) {
+        if (container.tid == title_id) {
+            registered_cci_files[filename] = true;
+            return true;
+        }
+    }
+
+    CciContainer container{};
+    container.tid = title_id;
+    container.filepath = filename;
+    // A synthetic single-content TMD lets AM report the title as an installed SDMC title and
+    // resolve its content through this handler.
+    container.tmd.Init();
+    container.tmd.SetTitleID(title_id);
+    cci_containers.push_back(std::move(container));
+    registered_cci_files[filename] = true;
+    return true;
+}
+
+bool CciHandler::HasTitle(u64 title_id) const {
+    for (const auto& container : cci_containers) {
+        if (container.tid == title_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const FileSys::Ticket* CciHandler::GetTicket(u64 title_id) const {
+    for (const auto& container : cci_containers) {
+        if (container.tid == title_id) {
+            return &container.ticket;
+        }
+    }
+    return nullptr;
+}
+
+const FileSys::TitleMetadata* CciHandler::GetTitleMetadata(u64 title_id) const {
+    for (const auto& container : cci_containers) {
+        if (container.tid == title_id) {
+            return &container.tmd;
+        }
+    }
+    return nullptr;
+}
+
+std::unique_ptr<FileUtil::IOFileBase> CciHandler::OpenContentFile(u64 title_id,
+                                                                 u64 content_index) const {
+    for (const auto& container : cci_containers) {
+        if (container.tid == title_id) {
+            FileSys::NCCHContainer ncch;
+            ncch.OpenFile(container.filepath, 0, static_cast<u32>(content_index));
+            return ncch.GetFile()->OpenCopy();
         }
     }
     return std::make_unique<FileUtil::NullIOFile>();
@@ -1690,6 +1770,112 @@ ResultVal<std::pair<TitleInfo, std::unique_ptr<Loader::SMDH>>> GetCIAInfos(
     return ResultUnknown;
 }
 
+InstallStatus InstallFromNus(u64 title_id, int version) {
+    LOG_DEBUG(Service_AM, "Downloading {:X}", title_id);
+
+    // NUS content is always content-DRM protected; a fresh CIAFile with CDN semantics installs
+    // it through the regular, encryption-aware CIA pipeline.
+    CIAFile install_file{Core::System::GetInstance(), GetTitleMediaType(title_id)};
+    // NUS tickets and TMDs are console-common downloads without a certificate section; decrypt
+    // their contents without enabling detached signature checks.
+    install_file.decryption_authorized = true;
+    install_file.do_signature_checks = false;
+
+    std::string path = fmt::format("/ccs/download/{:016X}/tmd", title_id);
+    if (version != -1) {
+        path += fmt::format(".{}", version);
+    }
+    auto tmd_response = Core::NUS::Download(path);
+    if (!tmd_response) {
+        LOG_ERROR(Service_AM, "Failed to download tmd for {:016X}", title_id);
+        return InstallStatus::ErrorFileNotFound;
+    }
+
+    path = fmt::format("/ccs/download/{:016X}/cetk", title_id);
+    auto cetk_response = Core::NUS::Download(path);
+    if (!cetk_response) {
+        LOG_ERROR(Service_AM, "Failed to download cetk for {:016X}", title_id);
+        return InstallStatus::ErrorFileNotFound;
+    }
+
+    FileSys::TitleMetadata tmd;
+    if (tmd.Load(*tmd_response) != Loader::ResultStatus::Success) {
+        LOG_ERROR(Service_AM, "Failed to parse tmd for {:016X}", title_id);
+        return InstallStatus::ErrorInvalid;
+    }
+
+    std::vector<u8> content;
+    const auto content_count = tmd.GetContentCount();
+    for (std::size_t i = 0; i < content_count; ++i) {
+        const std::string filename = fmt::format("{:08x}", tmd.GetContentIDByIndex(i));
+        path = fmt::format("/ccs/download/{:016X}/{}", title_id, filename);
+        const auto temp_response = Core::NUS::Download(path);
+        if (!temp_response) {
+            LOG_ERROR(Service_AM, "Failed to download content for {:016X}", title_id);
+            return InstallStatus::ErrorFileNotFound;
+        }
+        content.insert(content.end(), temp_response->begin(), temp_response->end());
+    }
+
+    FileSys::CIAHeader fake_header{
+        .header_size = sizeof(FileSys::CIAHeader),
+        .type = 0,
+        .version = 0,
+        .cert_size = 0,
+        .tik_size = static_cast<u32>(cetk_response->size()),
+        .tmd_size = static_cast<u32>(tmd_response->size()),
+        .meta_size = 0,
+    };
+    for (u16 i = 0; i < content_count; ++i) {
+        fake_header.SetContentPresent(i);
+    }
+    std::vector<u8> header_data(sizeof(fake_header));
+    std::memcpy(header_data.data(), &fake_header, sizeof(fake_header));
+
+    std::size_t current_offset = 0;
+    const auto write_to_cia_file_aligned = [&install_file, &current_offset](
+                                               std::vector<u8>& data) {
+        const u64 offset =
+            Common::AlignUp(current_offset + data.size(), FileSys::CIA_SECTION_ALIGNMENT);
+        data.resize(offset - current_offset, 0);
+        const auto result =
+            install_file.Write(current_offset, data.size(), true, false, data.data());
+        if (result.Failed()) {
+            LOG_ERROR(Service_AM, "CIA file installation aborted with error code {:08x}",
+                      result.Code().raw);
+            return InstallStatus::ErrorAborted;
+        }
+        current_offset += data.size();
+        return InstallStatus::Success;
+    };
+
+    InstallStatus result = write_to_cia_file_aligned(header_data);
+    if (result != InstallStatus::Success) {
+        return result;
+    }
+    result = write_to_cia_file_aligned(*cetk_response);
+    if (result != InstallStatus::Success) {
+        return result;
+    }
+    result = write_to_cia_file_aligned(*tmd_response);
+    if (result != InstallStatus::Success) {
+        return result;
+    }
+    result = write_to_cia_file_aligned(content);
+    if (result != InstallStatus::Success) {
+        return result;
+    }
+
+    install_file.SetDone();
+    const bool completed = install_file.Close();
+    for (const auto& install_result : install_file.GetInstallResults()) {
+        if (install_result.result.IsError()) {
+            return InstallStatus::ErrorInvalid;
+        }
+    }
+    return completed ? InstallStatus::Success : InstallStatus::ErrorAborted;
+}
+
 u64 GetTitleUpdateId(u64 title_id) {
     // Real services seem to just discard and replace the whole high word.
     return (title_id & 0xFFFFFFFF) | (static_cast<u64>(TID_HIGH_UPDATE) << 32);
@@ -1727,6 +1913,10 @@ FileSys::Ticket GetTicket(u64 title_id, u64 ticket_id) {
         if (bundle_ticket) {
             return *bundle_ticket;
         }
+        bundle_ticket = global_cci_handler.GetTicket(title_id);
+        if (bundle_ticket) {
+            return *bundle_ticket;
+        }
     }
 
     return ticket;
@@ -1749,6 +1939,9 @@ FileSys::TitleMetadata GetTitleMetadata(Service::FS::MediaType media_type, u64 t
         auto& bundle_handler = am->GetBundleCIAHandler();
         if (bundle_handler->HasTitle(tid, media_type)) {
             return *bundle_handler->GetTitleMetadata(tid, media_type);
+        }
+        if (global_cci_handler.HasTitle(tid)) {
+            return *global_cci_handler.GetTitleMetadata(tid);
         }
     }
 
@@ -1800,7 +1993,7 @@ std::string GetTitleMetadataPath(Service::FS::MediaType media_type, u64 tid, boo
 
 bool TitleContentExists(Service::FS::MediaType media_type, u64 tid, std::size_t index,
                         bool update) {
-    if (FileUtil::Exists(GetTitleContentPath(media_type, tid, index, update))) {
+    if (FileUtil::Exists(GetTitleContentPath(media_type, tid, index, update, false))) {
         return true;
     }
 
@@ -1810,6 +2003,9 @@ bool TitleContentExists(Service::FS::MediaType media_type, u64 tid, std::size_t 
         if (bundle_handler->HasTitle(tid, media_type)) {
             return bundle_handler->HasContent(tid, media_type, index);
         }
+        if (global_cci_handler.HasTitle(tid)) {
+            return true;
+        }
     }
 
     return false;
@@ -1817,7 +2013,7 @@ bool TitleContentExists(Service::FS::MediaType media_type, u64 tid, std::size_t 
 
 std::unique_ptr<FileUtil::IOFileBase> GetTitleContent(Service::FS::MediaType media_type, u64 tid,
                                                       std::size_t index, bool update) {
-    std::string path = GetTitleContentPath(media_type, tid, index, update);
+    std::string path = GetTitleContentPath(media_type, tid, index, update, false);
     if (FileUtil::Exists(path)) {
         return std::make_unique<FileUtil::IOFile>(path, "rb");
     }
@@ -1828,13 +2024,16 @@ std::unique_ptr<FileUtil::IOFileBase> GetTitleContent(Service::FS::MediaType med
         if (bundle_handler->HasTitle(tid, media_type, index)) {
             return bundle_handler->OpenContentFile(tid, media_type, index);
         }
+        if (global_cci_handler.HasTitle(tid)) {
+            return global_cci_handler.OpenContentFile(tid, index);
+        }
     }
 
     return std::make_unique<FileUtil::NullIOFile>();
 }
 
 std::string GetTitleContentPath(Service::FS::MediaType media_type, u64 tid, std::size_t index,
-                                bool update) {
+                                bool update, bool include_handlers) {
 
     if (media_type == Service::FS::MediaType::GameCard) {
         // TODO(B3N30): check if TID matches
@@ -1842,6 +2041,18 @@ std::string GetTitleContentPath(Service::FS::MediaType media_type, u64 tid, std:
             Core::System::GetInstance().ServiceManager().GetService<Service::FS::FS_USER>(
                 "fs:USER");
         return fs_user->GetRegisteredGamecardPath();
+    }
+
+    if (include_handlers) {
+        if (auto am = GetModule(Core::Global<Core::System>())) {
+            auto& bundle_handler = am->GetBundleCIAHandler();
+            if (bundle_handler->HasTitle(tid, media_type, index)) {
+                return bundle_handler->OpenContentFile(tid, media_type, index)->Filename();
+            }
+        }
+        if (global_cci_handler.HasTitle(tid)) {
+            return global_cci_handler.OpenContentFile(tid, index)->Filename();
+        }
     }
 
     if (!IsInstallableMediaType(media_type)) {
@@ -1969,6 +2180,12 @@ void Module::ScanForTicketsImpl() {
                 am_ticket_list.insert(std::make_pair(e.first, ticket->GetTicketID()));
             }
         }
+        for (const auto& container : global_cci_handler.cci_containers) {
+            if (am_ticket_list.find(container.tid) == am_ticket_list.end()) {
+                am_ticket_list.insert(
+                    std::make_pair(container.tid, container.ticket.GetTicketID()));
+            }
+        }
     }
     LOG_DEBUG(Service_AM, "Finished ticket scan");
 }
@@ -2026,11 +2243,11 @@ void Module::ScanForTitlesImpl(Service::FS::MediaType media_type) {
                         // TODO(PabloMK7) Move to TWL Nand, for now only check that
                         // the contents exists in CTR Nand as this is a SRL file
                         // instead of NCCH.
-                        if (FileUtil::Exists(GetTitleContentPath(media_type, tid))) {
+                        if (FileUtil::Exists(GetTitleContentPath(media_type, tid, 0, false, true))) {
                             am_title_list[static_cast<u32>(media_type)].push_back(tid);
                         }
                     } else {
-                        FileSys::NCCHContainer container(GetTitleContentPath(media_type, tid));
+                        FileSys::NCCHContainer container(GetTitleContentPath(media_type, tid, 0, false, true));
                         if (container.Load() == Loader::ResultStatus::Success) {
                             am_title_list[static_cast<u32>(media_type)].push_back(tid);
                         }
@@ -2050,6 +2267,14 @@ void Module::ScanForTitlesImpl(Service::FS::MediaType media_type) {
                               am_title_list[static_cast<u32>(media_type)].end(),
                               e.first) == am_title_list[static_cast<u32>(media_type)].end()) {
                     am_title_list[static_cast<u32>(media_type)].push_back(e.first);
+                }
+            }
+            if (media_type == FS::MediaType::SDMC) {
+                for (const auto& container : global_cci_handler.cci_containers) {
+                    auto& titles = am_title_list[static_cast<u32>(media_type)];
+                    if (std::find(titles.begin(), titles.end(), container.tid) == titles.end()) {
+                        titles.push_back(container.tid);
+                    }
                 }
             }
         }
@@ -5499,7 +5724,7 @@ void Module::Interface::FindCurrentContentInfos(Kernel::HLERequestContext& ctx) 
             for (auto& content_info : async_data->out_vec) {
                 const u16 index = content_info.index;
                 if (FileUtil::Exists(
-                        GetTitleContentPath(async_data->media_type, async_data->title_id, index)) &&
+                        GetTitleContentPath(async_data->media_type, async_data->title_id, index, false, true)) &&
                     !async_data->pending_indices.contains(index)) {
                     content_info.ownership |= OWNERSHIP_DOWNLOADED;
                 }
@@ -5567,7 +5792,7 @@ void Module::Interface::ListCurrentContentInfos(Kernel::HLERequestContext& ctx) 
             for (auto& content_info : async_data->out_vec) {
                 const u16 index = content_info.index;
                 if (FileUtil::Exists(
-                        GetTitleContentPath(async_data->media_type, async_data->title_id, index)) &&
+                        GetTitleContentPath(async_data->media_type, async_data->title_id, index, false, true)) &&
                     !async_data->pending_indices.contains(index)) {
                     content_info.ownership |= OWNERSHIP_DOWNLOADED;
                 }

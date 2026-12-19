@@ -277,6 +277,7 @@ public:
 
 private:
     friend void AuthorizeCIAFileDecryption(CIAFile* cia_file, Kernel::HLERequestContext& ctx);
+    friend InstallStatus InstallFromNus(u64 title_id, int version);
 
     static void PrepareContentPaths(Service::FS::MediaType media_type,
                                     PreparedTitleMetadata& prepared);
@@ -461,6 +462,34 @@ private:
     std::vector<FileSys::CIAContainer> cia_containers;
 };
 
+struct CciContainer {
+    u64 tid{};
+    std::string filepath;
+    FileSys::Ticket ticket;
+    FileSys::TitleMetadata tmd;
+};
+
+/// Exposes CCI/3DS files found in the user's game folders to the emulated HOME Menu without
+/// requiring them to be installed first.
+class CciHandler {
+public:
+    CciHandler();
+
+    bool RegisterCci(const std::string& filename);
+
+    bool HasTitle(u64 title_id) const;
+
+    const FileSys::Ticket* GetTicket(u64 title_id) const;
+
+    const FileSys::TitleMetadata* GetTitleMetadata(u64 title_id) const;
+
+    std::unique_ptr<FileUtil::IOFileBase> OpenContentFile(u64 title_id, u64 content_index) const;
+
+    std::vector<CciContainer> cci_containers;
+};
+
+CciHandler* getGlobalCciHandler();
+
 /**
  * Installs a CIA file from a specified file path.
  * @param path file path of the CIA file to install
@@ -481,6 +510,14 @@ InstallStatus CheckCIAToInstall(const std::string& path, bool& is_compressed, bo
  * Get CIA metadata information from file.
  */
 ResultVal<std::pair<TitleInfo, std::unique_ptr<Loader::SMDH>>> GetCIAInfos(const std::string& path);
+
+/**
+ * Downloads and installs a title from the Nintendo Update Service.
+ * @param title_id the title ID to download
+ * @param version the specific title version to download, or -1 for the latest
+ * @returns whether the install was successful or an error code
+ */
+InstallStatus InstallFromNus(u64 title_id, int version = -1);
 
 /**
  * Get the update title ID for a title
@@ -539,7 +576,7 @@ std::unique_ptr<FileUtil::IOFileBase> GetTitleContent(Service::FS::MediaType med
  * @returns string path to the .app file
  */
 std::string GetTitleContentPath(FS::MediaType media_type, u64 tid, std::size_t index = 0,
-                                bool update = false);
+                                bool update = false, bool include_handlers = false);
 
 /**
  * Get the folder for a title's installed content.

@@ -1422,7 +1422,7 @@ Result AppletManager::PrepareToStartApplication(u64 title_id, FS::MediaType medi
     if (media_type == FS::MediaType::GameCard) {
         path = system.GetCartridge();
     } else {
-        path = AM::GetTitleContentPath(media_type, title_id);
+        path = AM::GetTitleContentPath(media_type, title_id, 0, false, true);
     }
 
     next_app_mediatype = media_type;

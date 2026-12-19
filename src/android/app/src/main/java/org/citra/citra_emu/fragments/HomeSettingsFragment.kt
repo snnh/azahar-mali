@@ -140,6 +140,16 @@ class HomeSettingsFragment : Fragment() {
                 { mainActivity.ciaFileInstaller.launch(true) }
             ),
             HomeSetting(
+                R.string.system_files_download,
+                R.string.system_files_description,
+                R.drawable.ic_system_update,
+                {
+                    exitTransition = MaterialSharedAxis(MaterialSharedAxis.X, true)
+                    parentFragmentManager.primaryNavigationFragment?.findNavController()
+                        ?.navigate(R.id.action_homeSettingsFragment_to_systemFilesDownloadFragment)
+                }
+            ),
+            HomeSetting(
                 R.string.setup_system_files,
                 R.string.setup_system_files_description,
                 R.drawable.ic_system_update,

@@ -70,6 +70,9 @@ public:
     std::string GetCode() const override;
     std::string ToString() const override;
 
+    void SetBuiltIn(bool built_in_) override;
+    bool IsBuiltIn() const override;
+
     /// Gateway cheats look like:
     ///     [Name]
     ///     12345678 90ABCDEF
@@ -84,5 +87,6 @@ private:
     const std::string name;
     std::vector<CheatLine> cheat_lines;
     const std::string comments;
+    bool built_in = false;
 };
 } // namespace Cheats

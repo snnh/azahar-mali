@@ -74,7 +74,11 @@ void CheatEngine::SaveCheatFile(u64 title_id) const {
 
     auto cheats = GetCheats();
     for (const auto& cheat : cheats) {
-        file.WriteString(cheat->ToString());
+        // Built-in cheats are provided by the bundled database; only persist them when the user
+        // explicitly enabled them so the enabled state survives reloads.
+        if (!cheat->IsBuiltIn() || cheat->IsEnabled()) {
+            file.WriteString(cheat->ToString());
+        }
     }
 }
 

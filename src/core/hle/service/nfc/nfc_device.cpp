@@ -4,6 +4,9 @@
 
 #include <array>
 #include <chrono>
+#include <cstring>
+#include "common/string_util.h"
+#include "core/hle/applets/mii_selector.h"
 #include <boost/crc.hpp>
 #include <cryptopp/osrng.h>
 
@@ -52,8 +55,119 @@ NfcDevice::NfcDevice(Core::System& system_) : system{system_} {
 
 NfcDevice::~NfcDevice() = default;
 
+namespace {
+
+std::array<u8, 8> HexAmiiboId(const std::string& hex) {
+    std::array<u8, 8> bytes{};
+    for (std::size_t i = 0; i + 1 < hex.size() && i / 2 < bytes.size(); i += 2) {
+        bytes[i / 2] = static_cast<u8>(std::strtol(hex.substr(i, 2).c_str(), nullptr, 16));
+    }
+    return bytes;
+}
+
+EncryptedNTAG215File GenerateAmiibo(const std::string& id, const std::string& name = "+Amiibo+") {
+    EncryptedNTAG215File gen_file{};
+
+    constexpr std::array<u8, 17> amiibo_header = {
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0x48, 0x0f, 0xe0, 0xf1, 0x10, 0xff, 0xee, 0xa5,
+    };
+    constexpr std::array<u8, 9> amiibo_footer = {
+        0x01, 0x00, 0x0F, 0xBD, 0x00, 0x00, 0x00, 0x04, 0x5F,
+    };
+
+    auto* raw = reinterpret_cast<u8*>(&gen_file);
+    std::memcpy(raw, amiibo_header.data(), amiibo_header.size());
+    if (id.size() >= 17 && id[0] == '@') {
+        const auto id_bytes = HexAmiiboId(id.substr(1));
+        std::memcpy(raw + 84, id_bytes.data(), id_bytes.size());
+    }
+    std::memcpy(raw + 520, amiibo_footer.data(), amiibo_footer.size());
+
+    CryptoPP::AutoSeededRandomPool rng;
+    rng.GenerateBlock(reinterpret_cast<u8*>(&gen_file.uuid), sizeof(gen_file.uuid));
+
+    gen_file.uuid.uid[0] = 4;
+    gen_file.uuid.uid[3] = static_cast<u8>(0x88 ^ gen_file.uuid.uid[0] ^ gen_file.uuid.uid[1] ^
+                                          gen_file.uuid.uid[2]);
+    gen_file.uuid.lock_bytes[0] = static_cast<u8>(gen_file.uuid.uid[4] ^ gen_file.uuid.uid[5] ^
+                                                  gen_file.uuid.uid[6] ^ gen_file.uuid.nintendo_id);
+
+    gen_file.user_memory.owner_mii = HLE::Applets::MiiSelector::GetStandardMiiResult().selected_mii_data;
+    gen_file.user_memory.settings.settings.amiibo_initialized.Assign(1);
+
+    gen_file.user_memory.settings.write_date.SetYear(2005);
+    gen_file.user_memory.settings.write_date.SetMonth(11);
+    gen_file.user_memory.settings.write_date.SetDay(5);
+    gen_file.user_memory.settings.init_date.SetYear(2005);
+    gen_file.user_memory.settings.init_date.SetMonth(11);
+    gen_file.user_memory.settings.init_date.SetDay(5);
+
+    const auto amiibo_name = Common::UTF8ToUTF16(name);
+    for (std::size_t i = 0; i < amiibo_name.size() && i < gen_file.user_memory.settings.amiibo_name.size(); ++i) {
+        gen_file.user_memory.settings.amiibo_name[i] = static_cast<u16_be>(amiibo_name[i]);
+    }
+
+    const NTAG215File tmp_file = AmiiboCrypto::NfcDataToEncodedData(gen_file);
+    AmiiboCrypto::EncodeAmiibo(tmp_file, gen_file);
+    return gen_file;
+}
+
+} // Anonymous namespace
+
+bool makeAmiiboFile(std::string id, std::string file_path) {
+    std::string name;
+    const auto path_components = FileUtil::SplitPathComponents(file_path);
+    if (!path_components.empty()) {
+        name = path_components.back();
+        if (name.size() > 4) {
+            name.resize(name.size() - 4);
+        }
+        if (name.size() > 9) {
+            name.resize(9);
+        }
+    }
+
+    const EncryptedNTAG215File gen_file = GenerateAmiibo(id, name);
+
+    FileUtil::Delete(file_path);
+    FileUtil::IOFile amiibo_file(file_path, "wb");
+    if (!amiibo_file.IsOpen()) {
+        LOG_ERROR(Service_NFC, "Could not open amiibo file \"{}\"", file_path);
+        return false;
+    }
+    if (!amiibo_file.WriteBytes(&gen_file, sizeof(EncryptedNTAG215File))) {
+        LOG_ERROR(Service_NFC, "Could not write to amiibo file \"{}\"", file_path);
+        amiibo_file.Close();
+        FileUtil::Delete(file_path);
+        return false;
+    }
+    amiibo_file.Close();
+    return true;
+}
+
 bool NfcDevice::LoadAmiibo(std::string filename) {
-    FileUtil::IOFile amiibo_file(filename, "rb");
+    // "@<16 hex chars>" selects a bundled Amiibo ID and synthesizes an encrypted tag on the fly;
+    // "@previous" reuses the last generated tag. This is used by the in-game Amiibo database UI.
+    static EncryptedNTAG215File previous_file{};
+    static bool has_previous = false;
+    if ((filename == "@previous" && has_previous) ||
+        (filename.size() == 17 && filename[0] == '@')) {
+        encrypted_tag.file =
+            filename == "@previous" ? previous_file : GenerateAmiibo(filename);
+        previous_file = encrypted_tag.file;
+        has_previous = true;
+        tag.file = {};
+        amiibo_filename = filename;
+        device_state = DeviceState::TagFound;
+        is_tag_in_range = true;
+        is_plain_amiibo = false;
+        is_write_protected = true;
+        tag_out_of_range_event->Clear();
+        tag_in_range_event->Signal();
+        RescheduleTagRemoveEvent();
+        return true;
+    }
 
     if (!is_initalized) {
         LOG_ERROR(Service_NFC, "Not initialized");
@@ -66,15 +180,17 @@ bool NfcDevice::LoadAmiibo(std::string filename) {
         return false;
     }
 
-    if (!amiibo_file.IsOpen()) {
-        LOG_ERROR(Service_NFC, "Could not open amiibo file \"{}\"", filename);
-        return false;
-    }
-
-    if (!amiibo_file.ReadBytes(&tag.file, sizeof(tag.file))) {
-        LOG_ERROR(Service_NFC, "Could not read amiibo data from file \"{}\"", filename);
-        tag.file = {};
-        return false;
+    {
+        FileUtil::IOFile amiibo_file(filename, "rb");
+        if (!amiibo_file.IsOpen()) {
+            LOG_ERROR(Service_NFC, "Could not open amiibo file \"{}\"", filename);
+            return false;
+        }
+        if (!amiibo_file.ReadBytes(&tag.file, sizeof(tag.file))) {
+            LOG_ERROR(Service_NFC, "Could not read amiibo data from file \"{}\"", filename);
+            tag.file = {};
+            return false;
+        }
     }
 
     // TODO: Filter by allowed_protocols here

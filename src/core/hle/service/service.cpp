@@ -230,7 +230,8 @@ static bool AttemptLLE(const ServiceModuleInfo& service_module, u64 loading_titl
         (!enable_recommended_lle_modules || !service_module.is_online_recommended))
         return false;
     std::unique_ptr<Loader::AppLoader> loader =
-        Loader::GetLoader(AM::GetTitleContentPath(FS::MediaType::NAND, service_module.title_id));
+        Loader::GetLoader(
+            AM::GetTitleContentPath(FS::MediaType::NAND, service_module.title_id, 0, false, true));
     if (!loader) {
         LOG_ERROR(Service,
                   "Service module \"{}\" could not be loaded; Defaulting to HLE implementation.",

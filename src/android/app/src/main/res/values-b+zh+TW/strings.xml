@@ -171,6 +171,21 @@
 
     <!-- System files strings -->
     <string name="setup_system_files">系統檔案</string>
+    <string name="system_files_download">下載系統檔案</string>
+    <string name="system_files_description">下載系統檔案以取得 Mii 檔案、啟動 HOME 選單等</string>
+    <string name="download_system_files">下載系統檔案</string>
+    <string name="download">下載</string>
+    <string name="keys_missing">Azahar 缺少用於下載系統檔案的密鑰。</string>
+    <string name="how_to_get_keys"><![CDATA[<a href="https://web.archive.org/web/20240304203412/https://citra-emu.org/wiki/aes-keys/">如何取得密鑰？</a>]]></string>
+    <string name="downloading_files">正在下載檔案…</string>
+    <string name="downloading_files_description">請勿關閉應用程式。</string>
+    <string name="download_failed">下載失敗</string>
+    <string name="download_failed_description">請確認已連線至網際網路後再試一次。</string>
+    <string name="download_success">下載完成！</string>
+    <string name="download_cancelled">下載已取消</string>
+    <string name="download_cancelled_description">請重新開始下載，以免系統檔案不完整而導致問題。</string>
+    <string name="home_menu_warning">系統檔案警告</string>
+    <string name="home_menu_warning_description">由於 Android 的儲存存取框架在存取 Azahar 檔案時速度較慢，下載多個版本的系統檔案會大幅拖慢應用程式、即時存檔和應用程式清單的載入速度。請只下載您需要的檔案，以避免載入速度發生問題。</string>
     <string name="setup_system_files_description">執行系統檔案操作，如安裝系統檔案或啟動 HOME 選單</string>
     <string name="setup_tool_connect">連線到 Artic 設定工具</string>
     <string name="setup_system_files_preamble"><![CDATA[Azahar 需要來自真實掌機的獨有資料和韌體檔案才能使用其部分功能。此類檔案和資料可透過 <a href=https://github.com/azahar-emu/ArticSetupTool>Azahar Artic 設定工具</a>進行設定。<br>注意：<ul><li><b>此操作會將掌機獨有資料安裝到 Azahar，執行設定過程後請勿共享您的使用者或 nand 資料夾！</b></li><li>在執行設定過程時，Azahar 將關聯到執行設定工具的掌機。您可以隨時從模擬器配置選單的“系統檔案”分頁標籤中取消關聯掌機。</li><li>設定系統檔案後，請勿同時使用 Azahar 和 3DS 掌機連線上網，因為這可能會導致問題。</li><li>New 3DS 設定需要先進行舊版 3DS 設定才能運作（建議兩種設定模式都執行）。</li><li>無論執行設定工具的掌機型號如何，兩種設定模式均可運作。</li></ul>]]></string>
@@ -580,6 +595,12 @@
     <string name="menu_emulation_amiibo">Amiibo 虛擬公仔</string>
     <string name="menu_emulation_amiibo_load">載入</string>
     <string name="menu_emulation_amiibo_remove">移除</string>
+    <string name="amiibo_menu_generate">產生檔案</string>
+    <string name="amiibo_menu_previous">上一個 Amiibo</string>
+    <string name="amiibo_menu_recommended">推薦</string>
+    <string name="amiibo_menu_full_list">完整清單</string>
+    <string name="amiibo_generate_success">已產生 Amiibo 檔案</string>
+    <string name="amiibo_generate_failure">產生 Amiibo 檔案失敗</string>
     <string name="application_settings">個別應用程式設定</string>
     <string name="global_settings">全域設定</string>
     <string name="use_global">已自訂：長按即可重設為全域設定</string>
