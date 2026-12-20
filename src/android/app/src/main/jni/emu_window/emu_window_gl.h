@@ -54,6 +54,7 @@ private:
     std::atomic<PresentingState> presenting_state{};
 
     bool surface_current{};
+    int current_swap_interval{-1};
 
     std::mutex frame_mutex;
     std::condition_variable frame_cv;

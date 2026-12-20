@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <dlfcn.h>
+#include <time.h>
 #include <unistd.h>
 #include "common/logging/log.h"
 #include "jni/performance_hint.h"
@@ -45,6 +46,14 @@ const HintApi* GetApi() {
     return loaded ? &api : nullptr;
 }
 
+std::int64_t ThreadCpuTimeNs() {
+    timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {
+        return -1;
+    }
+    return static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000LL + ts.tv_nsec;
+}
+
 } // Anonymous namespace
 
 PerformanceHintSession::PerformanceHintSession(std::chrono::nanoseconds target)
@@ -81,6 +90,18 @@ void PerformanceHintSession::ReportWork(std::chrono::nanoseconds actual,
     if (target != current_target) {
         api->update_target(session, target.count());
         current_target = target;
+    }
+    // ADPF expects the actual CPU work of the frame, not the wall time spent sleeping in the
+    // frame limiter or waiting on the GPU. Using CLOCK_THREAD_CPUTIME_ID lets MediaTek's ADPF
+    // implementation size the CPU capacity for the real emulation workload and keeps the
+    // emulation thread out of the slow-core/low-clock state between frame bursts.
+    const std::int64_t cpu_now = ThreadCpuTimeNs();
+    if (cpu_now >= 0) {
+        if (last_cpu_time_ns >= 0 && cpu_now > last_cpu_time_ns) {
+            api->report_actual(session, cpu_now - last_cpu_time_ns);
+        }
+        last_cpu_time_ns = cpu_now;
+        return;
     }
     if (actual.count() > 0) {
         api->report_actual(session, actual.count());

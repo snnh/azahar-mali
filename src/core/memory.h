@@ -5,6 +5,7 @@
 #pragma once
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <boost/serialization/array.hpp>
@@ -72,7 +73,7 @@ struct PageTable {
             Entry(Pointers& pointers_, VAddr idx_) : pointers(pointers_), idx(idx_) {}
 
             Entry& operator=(MemoryRef value) {
-                pointers.raw[idx] = value.GetPtr();
+                pointers.raw[idx] = AdjustRawPointer(value.GetPtr(), idx);
                 pointers.refs[idx] = std::move(value);
                 return *this;
             }
@@ -85,6 +86,17 @@ struct PageTable {
             Pointers& pointers;
             VAddr idx;
         };
+
+        /// Stores the pointer biased by the page's virtual base so an access at vaddr can use
+        /// `raw[page] + vaddr` directly (Dynarmic absolute_offset_page_table).
+        static u8* AdjustRawPointer(u8* base, std::size_t idx) {
+            if (!base) {
+                return nullptr;
+            }
+            return reinterpret_cast<u8*>(
+                reinterpret_cast<std::uintptr_t>(base) -
+                (static_cast<std::uintptr_t>(idx) << CITRA_PAGE_BITS));
+        }
 
         Entry operator[](std::size_t idx) {
             return Entry(*this, static_cast<VAddr>(idx));
@@ -137,7 +149,7 @@ private:
         ar & attributes;
         ar & watchpoint_pages_map;
         for (std::size_t i = 0; i < PAGE_TABLE_NUM_ENTRIES; i++) {
-            pointers.raw[i] = pointers.refs[i].GetPtr();
+            pointers.raw[i] = Pointers::AdjustRawPointer(pointers.refs[i].GetPtr(), i);
         }
     }
     friend class boost::serialization::access;
@@ -284,6 +296,8 @@ public:
     /// Currently active page table
     void SetCurrentPageTable(const std::shared_ptr<PageTable>& page_table);
     std::shared_ptr<PageTable> GetCurrentPageTable() const;
+    /// Whether this is the page table in use, asked without a copy of the shared pointer.
+    bool IsCurrentPageTable(const std::shared_ptr<PageTable>& page_table) const;
 
     /**
      * Gets a pointer to the given address.
@@ -734,29 +748,29 @@ private:
         // Use a pointer to the shared pointer instead of the shared pointer directly to prevent
         // overhead in hot code.
         const std::shared_ptr<BackingMem>* backing_mem{};
+        u8* base_ptr{};
 
         PAddr region_start{};
         PAddr region_end{};
 
         PhysMemRegionInfo() = default;
 
-        PhysMemRegionInfo(const std::shared_ptr<BackingMem>* mem, PAddr reg_start, size_t reg_size)
-            : backing_mem(mem), region_start{reg_start},
+        PhysMemRegionInfo(const std::shared_ptr<BackingMem>* mem, PAddr reg_start, size_t reg_size,
+                          u8* base)
+            : backing_mem(mem), base_ptr(base), region_start{reg_start},
               region_end{reg_start + static_cast<PAddr>(reg_size)} {}
 
         bool valid() const {
             return backing_mem != nullptr;
         }
     };
-    PhysMemRegionInfo GetPhysMemRegionInfo(PAddr address);
+    const PhysMemRegionInfo& GetPhysMemRegionInfo(PAddr address) const;
 
     void MapPages(PageTable& page_table, u32 base, u32 size, MemoryRef memory, PageType type);
 
 private:
     class Impl;
     std::unique_ptr<Impl> impl;
-
-    PhysMemRegionInfo phys_mem_region_info_cache{};
 
     friend class boost::serialization::access;
     template <class Archive>

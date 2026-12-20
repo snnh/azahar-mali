@@ -172,13 +172,12 @@ private:
     /// Visible duration for the frame prior to previous_frame_length
     Clock::duration previous_previous_frame_length = Clock::duration::zero();
 
-    Clock::time_point start_svc_time = reset_point;
+    /// Sample every Nth SVC (and the IPC call nested inside it) to avoid paying for two clock
+    /// reads on every SVC. The measured time is scaled back up in End*Processing.
+    static constexpr u32 SVC_SAMPLE_RATE = 64;
+
     Clock::duration accumulated_svc_time = Clock::duration::zero();
-
-    Clock::time_point start_ipc_time = reset_point;
     Clock::duration accumulated_ipc_time = Clock::duration::zero();
-
-    Clock::time_point start_gpu_time = reset_point;
     Clock::duration accumulated_gpu_time = Clock::duration::zero();
 
     Clock::time_point start_swap_time = reset_point;

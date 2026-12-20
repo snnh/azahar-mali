@@ -177,6 +177,10 @@ u64 Timing::Timer::GetTicks() const {
 }
 
 void Timing::Timer::AddTicks(u64 ticks) {
+    if (cpu_clock_scale == 1.0) {
+        downcount -= ticks;
+        return;
+    }
     downcount -= static_cast<u64>(ticks * cpu_clock_scale);
 }
 
@@ -209,7 +213,7 @@ s64 Timing::Timer::GetMaxSliceLength() const {
     return MAX_SLICE_LENGTH;
 }
 
-void Timing::Timer::Advance() {
+bool Timing::Timer::AdvanceFast() {
     MoveEvents();
 
     s64 cycles_executed = slice_length - downcount;
@@ -218,6 +222,15 @@ void Timing::Timer::Advance() {
     slice_length = 0;
     downcount = 0;
 
+    if (!event_queue.empty() && event_queue.front().time <= executed_ticks) {
+        return true;
+    }
+
+    is_timer_sane = false;
+    return false;
+}
+
+void Timing::Timer::FireDueEvents() {
     is_timer_sane = true;
 
     while (!event_queue.empty() && event_queue.front().time <= executed_ticks) {
@@ -232,6 +245,12 @@ void Timing::Timer::Advance() {
     }
 
     is_timer_sane = false;
+}
+
+void Timing::Timer::Advance() {
+    if (AdvanceFast()) {
+        FireDueEvents();
+    }
 }
 
 void Timing::Timer::SetNextSlice(s64 max_slice_length) {

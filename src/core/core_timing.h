@@ -192,6 +192,14 @@ public:
 
         void Advance();
 
+        /// Commits executed ticks and drains cross-thread events without invoking callbacks.
+        /// Returns true if at least one event in the queue is now due and FireDueEvents() must be
+        /// called with this core set as the running CPU.
+        bool AdvanceFast();
+
+        /// Invokes all due event callbacks after AdvanceFast() returned true.
+        void FireDueEvents();
+
         void SetNextSlice(s64 max_slice_length = MAX_SLICE_LENGTH);
 
         void Idle();

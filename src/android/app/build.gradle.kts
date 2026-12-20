@@ -21,7 +21,8 @@ plugins {
  * next 680 years.
  */
 val autoVersion = (((System.currentTimeMillis() / 1000) - 1451606400) / 10).toInt()
-val abiFilter = listOf("arm64-v8a", "x86_64")
+val abiFilter = listOf("arm64-v8a")
+val mtkArmv9 = System.getenv("CITRA_MTK_ARMV9") == "1"
 
 val downloadedJniLibsPath = "${layout.buildDirectory.get().asFile.path}/downloadedJniLibs"
 
@@ -82,8 +83,16 @@ android {
                     "-DANDROID_ARM_NEON=true", // cryptopp requires Neon to work
                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON", // Support Android 15 16KiB page
                     // sizes
-                    "-DENABLE_GDBSTUB=OFF" // Disable GDB stub
+                    "-DENABLE_GDBSTUB=OFF", // Disable GDB stub
+                    // Dimensity (MT6995) target: optimize the release build harder than -O2.
+                    "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O3 -g -DNDEBUG",
+                    "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O3 -g -DNDEBUG",
+                    "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG",
+                    "-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG"
                 )
+                if (mtkArmv9) {
+                    arguments += "-DCITRA_MTK_ARMV9=ON"
+                }
             }
         }
 

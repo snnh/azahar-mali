@@ -461,6 +461,14 @@ private:
     // Only used between the translation of the request and the call of its handler.
     std::string translation_error;
 
+    friend class ServerSession;
+
+    /// Reinitializes this context for a new request (used by the synchronous one-slot reuse).
+    void ResetForRequest(std::shared_ptr<ServerSession> new_session,
+                         std::shared_ptr<Thread> new_thread);
+    /// Releases all request-owned references so the context can sit in the reuse slot while idle.
+    void PrepareForReuse();
+
     HLERequestContext();
     template <class Archive>
     void serialize(Archive& ar, const unsigned int);

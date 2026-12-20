@@ -171,6 +171,21 @@ option(CITRA_WARNINGS_AS_ERRORS "Enable warnings as errors" ON)
 option(CITRA_ADDRESS_SANITIZE "Enable address sanitizer" OFF)
 option(ENABLE_CCACHE "Use ccache to speed up subsequent builds" OFF)
 
+# The main target device is MediaTek Dimensity (MT6995, ARM64). Its cores support the
+# ARMv8.2 dot-product/FP16 and LSE extensions; use them for the Android arm64 build.
+option(CITRA_MTK_ARMV9 "Target ARMv9.2-A with SVE2 for MediaTek Dimensity 9300 and newer" OFF)
+if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
+    if(CITRA_MTK_ARMV9)
+        set(CITRA_ARM64_MARCH "armv9.2-a+sve2+dotprod+fp16+lse")
+    else()
+        set(CITRA_ARM64_MARCH "armv8.2-a+dotprod+fp16+lse")
+    endif()
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:C>:-march=${CITRA_ARM64_MARCH}>
+        $<$<COMPILE_LANGUAGE:CXX>:-march=${CITRA_ARM64_MARCH}>
+    )
+endif()
+
 # Handle incompatible options for libretro builds
 if(ENABLE_LIBRETRO)
     if(ANDROID)

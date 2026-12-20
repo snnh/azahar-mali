@@ -37,6 +37,12 @@ add_library(citra-android SHARED
 target_link_libraries(citra-android PRIVATE audio_core citra_common citra_core input_common network)
 target_link_libraries(citra-android PRIVATE android camera2ndk inih jnigraphics log mediandk yuv)
 
+# Only the JNI entry points need to be visible from the final shared library; keep static library
+# symbols internal so the linker can optimize and strip them.
+if (NOT MSVC AND NOT APPLE)
+    target_link_options(citra-android PRIVATE -Wl,--exclude-libs,ALL)
+endif()
+
 if (ENABLE_OPENGL)
     target_sources(citra-android PRIVATE
         emu_window/emu_window_gl.cpp

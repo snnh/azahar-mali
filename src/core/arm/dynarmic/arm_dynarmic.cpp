@@ -189,7 +189,7 @@ ARM_Dynarmic::~ARM_Dynarmic() = default;
 MICROPROFILE_DEFINE(ARM_Jit, "ARM JIT", "ARM JIT", MP_RGB(255, 64, 64));
 
 void ARM_Dynarmic::Run() {
-    ASSERT(memory.GetCurrentPageTable() == current_page_table);
+    ASSERT(memory.IsCurrentPageTable(current_page_table));
     MICROPROFILE_SCOPE(ARM_Jit);
     if (break_flag) [[unlikely]] {
         return;
@@ -364,6 +364,9 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
     config.callbacks = cb.get();
     if (current_page_table) {
         config.page_table = &current_page_table->GetPointerArray();
+        // PageTable raw entries are biased by the page's virtual base so generated memory
+        // accesses can use [entry + vaddr] directly, saving the page-mask AND per access.
+        config.absolute_offset_page_table = true;
     }
     config.coprocessors[15] = std::make_shared<DynarmicCP15>(cp15_state);
     config.define_unpredictable_behaviour = true;

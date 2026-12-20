@@ -117,6 +117,10 @@ public:
     std::shared_ptr<BackingMem> n3ds_extra_ram_mem;
     std::shared_ptr<BackingMem> dsp_mem;
 
+    // Immutable lookup table. Keeping this precomputed avoids a mutable cache shared between
+    // the CPU and GPU threads and removes the region lookup from the access hot path.
+    std::array<PhysMemRegionInfo, 4> phys_regions{};
+
     PAddr plugin_fb_address{};
 
     Impl(Core::System& system_);
@@ -197,7 +201,7 @@ public:
             case PageType::Memory: {
                 DEBUG_ASSERT(page_table.pointers[page_index]);
 
-                const u8* src_ptr = page_table.pointers[page_index] + page_offset;
+                const u8* src_ptr = page_table.pointers[page_index] + current_vaddr;
                 std::memcpy(dest_buffer, src_ptr, copy_amount);
                 break;
             }
@@ -216,7 +220,8 @@ public:
                     RasterizerFlushVirtualRegion(current_vaddr, static_cast<u32>(copy_amount),
                                                  FlushMode::Flush);
                 }
-                std::memcpy(dest_buffer, GetPointerForRasterizerCache(current_vaddr), copy_amount);
+                std::memcpy(dest_buffer, GetPointerForRasterizerCacheRaw(current_vaddr),
+                            copy_amount);
                 break;
             }
             default:
@@ -255,7 +260,7 @@ public:
             case PageType::Memory: {
                 DEBUG_ASSERT(page_table.pointers[page_index]);
 
-                u8* dest_ptr = page_table.pointers[page_index] + page_offset;
+                u8* dest_ptr = page_table.pointers[page_index] + current_vaddr;
                 std::memcpy(dest_ptr, src_buffer, copy_amount);
                 break;
             }
@@ -274,7 +279,8 @@ public:
                     RasterizerFlushVirtualRegion(current_vaddr, static_cast<u32>(copy_amount),
                                                  FlushMode::Invalidate);
                 }
-                std::memcpy(GetPointerForRasterizerCache(current_vaddr), src_buffer, copy_amount);
+                std::memcpy(GetPointerForRasterizerCacheRaw(current_vaddr), src_buffer,
+                            copy_amount);
                 break;
             }
             default:
@@ -304,6 +310,73 @@ public:
 
         UNREACHABLE();
         return MemoryRef{};
+    }
+
+    /// Raw pointer for a rasterizer-cached address, without constructing a MemoryRef (which
+    /// would copy a shared_ptr through atomic refcounts on every guest access).
+    u8* GetPointerForRasterizerCacheRaw(VAddr addr) const {
+        if (addr >= LINEAR_HEAP_VADDR && addr < LINEAR_HEAP_VADDR_END) {
+            return fcram.get() + (addr - LINEAR_HEAP_VADDR);
+        }
+        if (addr >= NEW_LINEAR_HEAP_VADDR && addr < NEW_LINEAR_HEAP_VADDR_END) {
+            return fcram.get() + (addr - NEW_LINEAR_HEAP_VADDR);
+        }
+        if (addr >= VRAM_VADDR && addr < VRAM_VADDR_END) {
+            return vram.get() + (addr - VRAM_VADDR);
+        }
+        if (addr >= PLUGIN_3GX_FB_VADDR && addr < PLUGIN_3GX_FB_VADDR_END && plugin_fb_address) {
+            return fcram.get() + (addr - PLUGIN_3GX_FB_VADDR + plugin_fb_address - FCRAM_PADDR);
+        }
+
+        return nullptr;
+    }
+
+    /// Single-access fast path: flush/invalidate the one rasterizer region containing the access.
+    /// Falls back to the general range path if the access crosses a region boundary.
+    void RasterizerFlushVirtualAccess(VAddr start, u32 size, FlushMode mode) {
+        VAddr region_start;
+        VAddr region_end;
+        PAddr paddr_region_start;
+        bool matched = true;
+        if (start >= LINEAR_HEAP_VADDR && start < LINEAR_HEAP_VADDR_END) {
+            region_start = LINEAR_HEAP_VADDR;
+            region_end = LINEAR_HEAP_VADDR_END;
+            paddr_region_start = FCRAM_PADDR;
+        } else if (start >= NEW_LINEAR_HEAP_VADDR && start < NEW_LINEAR_HEAP_VADDR_END) {
+            region_start = NEW_LINEAR_HEAP_VADDR;
+            region_end = NEW_LINEAR_HEAP_VADDR_END;
+            paddr_region_start = FCRAM_PADDR;
+        } else if (start >= VRAM_VADDR && start < VRAM_VADDR_END) {
+            region_start = VRAM_VADDR;
+            region_end = VRAM_VADDR_END;
+            paddr_region_start = VRAM_PADDR;
+        } else if (plugin_fb_address && start >= PLUGIN_3GX_FB_VADDR &&
+                   start < PLUGIN_3GX_FB_VADDR_END) {
+            region_start = PLUGIN_3GX_FB_VADDR;
+            region_end = PLUGIN_3GX_FB_VADDR_END;
+            paddr_region_start = plugin_fb_address;
+        } else {
+            matched = false;
+        }
+
+        if (!matched || size > region_end - start) {
+            RasterizerFlushVirtualRegion(start, size, mode);
+            return;
+        }
+
+        auto* rasterizer = system.GPU().Renderer().Rasterizer();
+        const PAddr physical_start = paddr_region_start + (start - region_start);
+        switch (mode) {
+        case FlushMode::Flush:
+            rasterizer->FlushRegion(physical_start, size);
+            break;
+        case FlushMode::Invalidate:
+            rasterizer->InvalidateRegion(physical_start, size);
+            break;
+        case FlushMode::FlushAndInvalidate:
+            rasterizer->FlushAndInvalidateRegion(physical_start, size);
+            break;
+        }
     }
 
     void RasterizerFlushVirtualRegion(VAddr start, u32 size, FlushMode mode) {
@@ -398,7 +471,14 @@ MemorySystem::Impl::Impl(Core::System& system_)
     : system{system_}, fcram_mem(std::make_shared<BackingMemImpl<Region::FCRAM>>(*this)),
       vram_mem(std::make_shared<BackingMemImpl<Region::VRAM>>(*this)),
       n3ds_extra_ram_mem(std::make_shared<BackingMemImpl<Region::N3DS>>(*this)),
-      dsp_mem(std::make_shared<BackingMemImpl<Region::DSP>>(*this)) {}
+      dsp_mem(std::make_shared<BackingMemImpl<Region::DSP>>(*this)) {
+    phys_regions = {{
+        {&vram_mem, VRAM_PADDR, VRAM_SIZE, vram.get()},
+        {&dsp_mem, DSP_RAM_PADDR, DSP_RAM_SIZE, dsp_ram.get()},
+        {&fcram_mem, FCRAM_PADDR, FCRAM_N3DS_SIZE, fcram.get()},
+        {&n3ds_extra_ram_mem, N3DS_EXTRA_RAM_PADDR, N3DS_EXTRA_RAM_SIZE, n3ds_extra_ram.get()},
+    }};
+}
 
 MemorySystem::MemorySystem(Core::System& system) : impl(std::make_unique<Impl>(system)) {}
 MemorySystem::~MemorySystem() = default;
@@ -418,6 +498,10 @@ void MemorySystem::SetCurrentPageTable(const std::shared_ptr<PageTable>& page_ta
 
 std::shared_ptr<PageTable> MemorySystem::GetCurrentPageTable() const {
     return impl->current_page_table;
+}
+
+bool MemorySystem::IsCurrentPageTable(const std::shared_ptr<PageTable>& page_table) const {
+    return impl->current_page_table == page_table;
 }
 
 void MemorySystem::RasterizerFlushVirtualRegion(VAddr start, u32 size, FlushMode mode) {
@@ -596,7 +680,7 @@ T MemorySystem::Read(const std::shared_ptr<PageTable>& page_table, const VAddr v
     if (page_pointer) {
         // NOTE: Avoid adding any extra logic to this fast-path block
         ReadType value;
-        std::memcpy(&value, &page_pointer[vaddr & CITRA_PAGE_MASK], read_size);
+        std::memcpy(&value, &page_pointer[vaddr], read_size);
         return value;
     }
 
@@ -653,17 +737,17 @@ T MemorySystem::Read(const std::shared_ptr<PageTable>& page_table, const VAddr v
         return value;
     }
     [[likely]] case PageType::RasterizerCachedMemory: {
-        RasterizerFlushVirtualRegion(vaddr, read_size, FlushMode::Flush);
+        impl->RasterizerFlushVirtualAccess(vaddr, read_size, FlushMode::Flush);
 
         ReadType value;
-        std::memcpy(&value, GetPointerForRasterizerCache(vaddr), read_size);
+        std::memcpy(&value, impl->GetPointerForRasterizerCacheRaw(vaddr), read_size);
         return value;
     }
     case PageType::RasterizerCachedMemoryWatchpoint: {
-        RasterizerFlushVirtualRegion(vaddr, read_size, FlushMode::Flush);
+        impl->RasterizerFlushVirtualAccess(vaddr, read_size, FlushMode::Flush);
 
         ReadType value;
-        std::memcpy(&value, GetPointerForRasterizerCache(vaddr), read_size);
+        std::memcpy(&value, impl->GetPointerForRasterizerCacheRaw(vaddr), read_size);
 
 #ifdef ENABLE_GDBSTUB
         if (GDBStub::CheckBreakpoint(vaddr, read_size, GDBStub::BreakpointType::Read)) {
@@ -690,7 +774,7 @@ void MemorySystem::Write(const std::shared_ptr<PageTable>& page_table, const VAd
     u8* page_pointer = page_table->pointers[vaddr >> CITRA_PAGE_BITS];
     if (page_pointer) {
         // NOTE: Avoid adding any extra logic to this fast-path block
-        std::memcpy(&page_pointer[vaddr & CITRA_PAGE_MASK], &data, sizeof(T));
+        std::memcpy(&page_pointer[vaddr], &data, sizeof(T));
         return;
     }
 
@@ -741,13 +825,13 @@ void MemorySystem::Write(const std::shared_ptr<PageTable>& page_table, const VAd
         break;
     }
     [[likely]] case PageType::RasterizerCachedMemory: {
-        RasterizerFlushVirtualRegion(vaddr, sizeof(T), FlushMode::Invalidate);
-        std::memcpy(GetPointerForRasterizerCache(vaddr), &data, sizeof(T));
+        impl->RasterizerFlushVirtualAccess(vaddr, sizeof(T), FlushMode::Invalidate);
+        std::memcpy(impl->GetPointerForRasterizerCacheRaw(vaddr), &data, sizeof(T));
         break;
     }
     case PageType::RasterizerCachedMemoryWatchpoint: {
-        RasterizerFlushVirtualRegion(vaddr, sizeof(T), FlushMode::Invalidate);
-        std::memcpy(GetPointerForRasterizerCache(vaddr), &data, sizeof(T));
+        impl->RasterizerFlushVirtualAccess(vaddr, sizeof(T), FlushMode::Invalidate);
+        std::memcpy(impl->GetPointerForRasterizerCacheRaw(vaddr), &data, sizeof(T));
 
 #ifdef ENABLE_GDBSTUB
         if (GDBStub::CheckBreakpoint(vaddr, sizeof(T), GDBStub::BreakpointType::Write)) {
@@ -767,8 +851,7 @@ bool MemorySystem::WriteExclusive(const VAddr vaddr, const T data, const T expec
     u8* page_pointer = impl->current_page_table->pointers[vaddr >> CITRA_PAGE_BITS];
 
     if (page_pointer) {
-        const auto volatile_pointer =
-            reinterpret_cast<volatile T*>(&page_pointer[vaddr & CITRA_PAGE_MASK]);
+        const auto volatile_pointer = reinterpret_cast<volatile T*>(&page_pointer[vaddr]);
         return Common::AtomicCompareAndSwap(volatile_pointer, data, expected);
     }
 
@@ -799,15 +882,15 @@ bool MemorySystem::WriteExclusive(const VAddr vaddr, const T data, const T expec
         return ret;
     }
     [[likely]] case PageType::RasterizerCachedMemory: {
-        RasterizerFlushVirtualRegion(vaddr, sizeof(T), FlushMode::Invalidate);
+        impl->RasterizerFlushVirtualAccess(vaddr, sizeof(T), FlushMode::Invalidate);
         const auto volatile_pointer =
-            reinterpret_cast<volatile T*>(GetPointerForRasterizerCache(vaddr).GetPtr());
+            reinterpret_cast<volatile T*>(impl->GetPointerForRasterizerCacheRaw(vaddr));
         return Common::AtomicCompareAndSwap(volatile_pointer, data, expected);
     }
     case PageType::RasterizerCachedMemoryWatchpoint: {
-        RasterizerFlushVirtualRegion(vaddr, sizeof(T), FlushMode::Invalidate);
+        impl->RasterizerFlushVirtualAccess(vaddr, sizeof(T), FlushMode::Invalidate);
         const auto volatile_pointer =
-            reinterpret_cast<volatile T*>(GetPointerForRasterizerCache(vaddr).GetPtr());
+            reinterpret_cast<volatile T*>(impl->GetPointerForRasterizerCacheRaw(vaddr));
 
 #ifdef ENABLE_GDBSTUB
         if (GDBStub::CheckBreakpoint(vaddr, sizeof(T), GDBStub::BreakpointType::Write)) {
@@ -845,14 +928,14 @@ bool MemorySystem::IsValidPhysicalAddress(const PAddr paddr) {
 u8* MemorySystem::GetPointer(const VAddr vaddr) {
     u8* page_pointer = impl->current_page_table->pointers[vaddr >> CITRA_PAGE_BITS];
     if (page_pointer) {
-        return page_pointer + (vaddr & CITRA_PAGE_MASK);
+        return page_pointer + vaddr;
     }
 
     if (impl->current_page_table->attributes[vaddr >> CITRA_PAGE_BITS] ==
             PageType::RasterizerCachedMemory ||
         impl->current_page_table->attributes[vaddr >> CITRA_PAGE_BITS] ==
             PageType::RasterizerCachedMemoryWatchpoint) {
-        return GetPointerForRasterizerCache(vaddr);
+        return impl->GetPointerForRasterizerCacheRaw(vaddr);
     }
 
     LOG_ERROR(HW_Memory, "unknown GetPointer @ 0x{:08x} at PC 0x{:08X}", vaddr, impl->GetPC());
@@ -862,14 +945,14 @@ u8* MemorySystem::GetPointer(const VAddr vaddr) {
 const u8* MemorySystem::GetPointer(const VAddr vaddr) const {
     const u8* page_pointer = impl->current_page_table->pointers[vaddr >> CITRA_PAGE_BITS];
     if (page_pointer) {
-        return page_pointer + (vaddr & CITRA_PAGE_MASK);
+        return page_pointer + vaddr;
     }
 
     if (impl->current_page_table->attributes[vaddr >> CITRA_PAGE_BITS] ==
             PageType::RasterizerCachedMemory ||
         impl->current_page_table->attributes[vaddr >> CITRA_PAGE_BITS] ==
             PageType::RasterizerCachedMemoryWatchpoint) {
-        return GetPointerForRasterizerCache(vaddr);
+        return impl->GetPointerForRasterizerCacheRaw(vaddr);
     }
 
     LOG_ERROR(HW_Memory, "unknown GetPointer @ 0x{:08x}", vaddr);
@@ -893,61 +976,29 @@ std::string MemorySystem::ReadCString(VAddr vaddr, std::size_t max_length) {
     return string;
 }
 
-MemorySystem::PhysMemRegionInfo MemorySystem::GetPhysMemRegionInfo(PAddr address) {
-    if (address >= phys_mem_region_info_cache.region_start &&
-        address < phys_mem_region_info_cache.region_end) {
-        return phys_mem_region_info_cache;
-    }
-
-    constexpr std::array memory_areas = {
-        std::make_pair(VRAM_PADDR, VRAM_SIZE),
-        std::make_pair(DSP_RAM_PADDR, DSP_RAM_SIZE),
-        std::make_pair(FCRAM_PADDR, FCRAM_N3DS_SIZE),
-        std::make_pair(N3DS_EXTRA_RAM_PADDR, N3DS_EXTRA_RAM_SIZE),
-    };
-
-    const auto area = std::find_if(memory_areas.begin(), memory_areas.end(), [&](const auto& area) {
+const MemorySystem::PhysMemRegionInfo& MemorySystem::GetPhysMemRegionInfo(PAddr address) const {
+    for (const auto& region : impl->phys_regions) {
         // Note: the region end check is inclusive because the user can pass in an address that
-        // represents an open right bound
-        return address >= area.first && address <= area.first + area.second;
-    });
-
-    if (area == memory_areas.end()) [[unlikely]] {
-        LOG_ERROR(HW_Memory, "Unknown GetPhysMemRegionInfo @ {:#08X} at PC {:#08X}", address,
-                  impl->GetPC());
-        phys_mem_region_info_cache = PhysMemRegionInfo();
-        return phys_mem_region_info_cache;
+        // represents an open right bound.
+        if (address >= region.region_start && address <= region.region_end) {
+            return region;
+        }
     }
 
-    switch (area->first) {
-    case VRAM_PADDR:
-        phys_mem_region_info_cache = {&impl->vram_mem, area->first, area->second};
-        break;
-    case DSP_RAM_PADDR:
-        phys_mem_region_info_cache = {&impl->dsp_mem, area->first, area->second};
-        break;
-    case FCRAM_PADDR:
-        phys_mem_region_info_cache = {&impl->fcram_mem, area->first, area->second};
-        break;
-    case N3DS_EXTRA_RAM_PADDR:
-        phys_mem_region_info_cache = {&impl->n3ds_extra_ram_mem, area->first, area->second};
-        break;
-    default:
-        UNREACHABLE();
-    }
-
-    return phys_mem_region_info_cache;
+    LOG_ERROR(HW_Memory, "Unknown GetPhysMemRegionInfo @ {:#08X} at PC {:#08X}", address,
+              impl->GetPC());
+    static const PhysMemRegionInfo invalid{};
+    return invalid;
 }
 
 u8* MemorySystem::GetPhysicalPointer(PAddr address) {
-    auto target_mem = GetPhysMemRegionInfo(address);
+    const auto& target_mem = GetPhysMemRegionInfo(address);
 
     if (!target_mem.valid()) [[unlikely]] {
         return {nullptr};
     }
 
-    u32 offset_into_region = address - target_mem.region_start;
-    return target_mem.backing_mem->get()->GetPtr() + offset_into_region;
+    return target_mem.base_ptr + (address - target_mem.region_start);
 }
 
 MemoryRef MemorySystem::GetPhysicalRef(PAddr address) {
@@ -1185,7 +1236,7 @@ void MemorySystem::ZeroBlock(const Kernel::Process& process, const VAddr dest_ad
         case PageType::Memory: {
             DEBUG_ASSERT(page_table.pointers[page_index]);
 
-            u8* dest_ptr = page_table.pointers[page_index] + page_offset;
+            u8* dest_ptr = page_table.pointers[page_index] + current_vaddr;
             std::memset(dest_ptr, 0, copy_amount);
             break;
         }
@@ -1202,7 +1253,7 @@ void MemorySystem::ZeroBlock(const Kernel::Process& process, const VAddr dest_ad
         case PageType::RasterizerCachedMemoryWatchpoint: {
             RasterizerFlushVirtualRegion(current_vaddr, static_cast<u32>(copy_amount),
                                          FlushMode::Invalidate);
-            std::memset(GetPointerForRasterizerCache(current_vaddr), 0, copy_amount);
+            std::memset(impl->GetPointerForRasterizerCacheRaw(current_vaddr), 0, copy_amount);
             break;
         }
         default:
@@ -1244,7 +1295,7 @@ void MemorySystem::CopyBlock(const Kernel::Process& dest_process,
         }
         case PageType::Memory: {
             DEBUG_ASSERT(page_table.pointers[page_index]);
-            const u8* src_ptr = page_table.pointers[page_index] + page_offset;
+            const u8* src_ptr = page_table.pointers[page_index] + current_vaddr;
             WriteBlock(dest_process, dest_addr, src_ptr, copy_amount);
             break;
         }
@@ -1261,7 +1312,7 @@ void MemorySystem::CopyBlock(const Kernel::Process& dest_process,
         case PageType::RasterizerCachedMemoryWatchpoint: {
             RasterizerFlushVirtualRegion(current_vaddr, static_cast<u32>(copy_amount),
                                          FlushMode::Flush);
-            WriteBlock(dest_process, dest_addr, GetPointerForRasterizerCache(current_vaddr),
+            WriteBlock(dest_process, dest_addr, impl->GetPointerForRasterizerCacheRaw(current_vaddr),
                        copy_amount);
             break;
         }

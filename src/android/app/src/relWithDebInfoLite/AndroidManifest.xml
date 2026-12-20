@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- relWithDebInfoLite is non-debuggable so production-like CPU profiles can be collected.
+         Enable shell profiling only for this build type, not for release. -->
+    <application>
+        <profileable android:shell="true" />
+    </application>
+</manifest>

@@ -81,6 +81,9 @@ void Thread::serialize(Archive& ar, const unsigned int file_version) {
     }
     ar & wakeup_callback;
     ar & unschedule_mode;
+    if constexpr (Archive::is_loading::value) {
+        has_wakeup_event.store(true, std::memory_order_relaxed);
+    }
 }
 SERIALIZE_IMPL(Thread)
 
@@ -107,7 +110,10 @@ Thread* ThreadManager::GetCurrentThread() const {
 
 void Thread::Stop() {
     // Cancel any outstanding wakeup events for this thread
-    thread_manager.kernel.timing.UnscheduleEvent(thread_manager.ThreadWakeupEventType, thread_id);
+    if (has_wakeup_event.exchange(false, std::memory_order_acq_rel)) {
+        thread_manager.kernel.timing.UnscheduleEvent(thread_manager.ThreadWakeupEventType,
+                                                     thread_id);
+    }
     thread_manager.wakeup_callback_table.erase(thread_id);
 
     // Clean up thread from ready queue
@@ -177,16 +183,19 @@ void ThreadManager::SwitchContext(Thread* new_thread) {
                    "Thread must be ready to become running.");
 
         // Cancel any outstanding wakeup events for this thread
-        timing.UnscheduleEvent(ThreadWakeupEventType, new_thread->thread_id);
+        if (new_thread->has_wakeup_event.exchange(false, std::memory_order_acq_rel)) {
+            timing.UnscheduleEvent(ThreadWakeupEventType, new_thread->thread_id);
+        }
 
         current_thread = SharedFrom(new_thread);
+        const std::shared_ptr<Process> new_process = new_thread->owner_process.lock();
 
         ready_queue.remove(new_thread->current_priority, new_thread);
         new_thread->status = ThreadStatus::Running;
 
-        ASSERT(current_thread->owner_process.lock());
-        if (previous_process != current_thread->owner_process.lock()) {
-            kernel.SetCurrentProcessForCPU(current_thread->owner_process.lock(), cpu->GetID());
+        ASSERT(new_process);
+        if (previous_process != new_process) {
+            kernel.SetCurrentProcessForCPU(new_process, cpu->GetID());
         }
 
         cpu->LoadContext(new_thread->context);
@@ -313,6 +322,7 @@ void Thread::WakeAfterDelay(s64 nanoseconds, bool thread_safe_mode) {
         return;
     std::size_t core = thread_safe_mode ? core_id : std::numeric_limits<std::size_t>::max();
 
+    has_wakeup_event.store(true, std::memory_order_release);
     thread_manager.kernel.timing.ScheduleEvent(nsToCycles(nanoseconds),
                                                thread_manager.ThreadWakeupEventType, thread_id,
                                                core, thread_safe_mode);
@@ -511,7 +521,7 @@ std::shared_ptr<Thread> SetupMainThread(KernelSystem& kernel, u32 entry_point, u
 }
 
 bool ThreadManager::HaveReadyThreads() {
-    return ready_queue.get_first() != nullptr;
+    return !ready_queue.empty();
 }
 
 void ThreadManager::Reschedule() {
@@ -537,7 +547,9 @@ void ThreadManager::Reschedule() {
     if (next == cur) {
         cpu->ClearExclusiveState();
         cur->last_running_ticks = cpu->GetTimer().GetTicks();
-        kernel.timing.UnscheduleEvent(ThreadWakeupEventType, cur->thread_id);
+        if (cur->has_wakeup_event.exchange(false, std::memory_order_acq_rel)) {
+            kernel.timing.UnscheduleEvent(ThreadWakeupEventType, cur->thread_id);
+        }
         return;
     }
 

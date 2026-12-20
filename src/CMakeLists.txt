@@ -203,6 +203,27 @@ add_subdirectory(audio_core)
 add_subdirectory(network)
 add_subdirectory(input_common)
 
+# The bundled JIT/CPU hot libraries are added before src/ enables IPO, so apply LTO to them
+# explicitly. This lets the final link inline across the dynarmic/teakra and emulator boundaries.
+if (ENABLE_LTO)
+    foreach (target dynarmic mcl teakra)
+        if (TARGET ${target})
+            set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+        endif()
+    endforeach()
+endif()
+
+# Hide symbols of the internal emulation libraries in the final shared object. Keep video_core at
+# its existing visibility for now so this build-only change stays independent of the GPU backend.
+if (NOT MSVC)
+    foreach (target citra_common citra_core audio_core network input_common dynarmic mcl teakra)
+        if (TARGET ${target})
+            set_property(TARGET ${target} PROPERTY CXX_VISIBILITY_PRESET hidden)
+            set_property(TARGET ${target} PROPERTY VISIBILITY_INLINES_HIDDEN YES)
+        endif()
+    endforeach()
+endif()
+
 if (ENABLE_TESTS)
     add_subdirectory(tests)
 endif()

@@ -29,6 +29,24 @@ constexpr std::size_t IgnoreFrames = 5;
 
 namespace Core {
 
+namespace {
+
+// SVCs run on each emulated CPU thread. Keep sampling bookkeeping thread-local so cores do not
+// overwrite each other's begin/end pairing; sampled times are scaled up when accumulated.
+struct TimingSampleState {
+    PerfStats::Clock::time_point svc_start;
+    PerfStats::Clock::time_point ipc_start;
+    PerfStats::Clock::time_point gpu_start;
+    u32 svc_sample_countdown = 0;
+    bool svc_active = false;
+    bool ipc_active = false;
+    bool gpu_active = false;
+};
+
+thread_local TimingSampleState timing_sample;
+
+} // namespace
+
 bool PerfStats::game_frames_updated = true;
 
 PerfStats::PerfStats(u64 title_id) : title_id(title_id) {}
@@ -51,27 +69,72 @@ PerfStats::~PerfStats() {
 }
 
 void PerfStats::BeginSVCProcessing() {
-    start_svc_time = Clock::now();
+    auto& sample = timing_sample;
+    if (sample.svc_sample_countdown != 0) {
+        --sample.svc_sample_countdown;
+        sample.svc_active = false;
+        return;
+    }
+
+    sample.svc_sample_countdown = SVC_SAMPLE_RATE - 1;
+    sample.svc_active = true;
+    sample.svc_start = Clock::now();
 }
 
 void PerfStats::EndSVCProcessing() {
-    accumulated_svc_time += (Clock::now() - start_svc_time);
+    auto& sample = timing_sample;
+    if (!sample.svc_active) {
+        return;
+    }
+
+    sample.svc_active = false;
+    accumulated_svc_time += (Clock::now() - sample.svc_start) * SVC_SAMPLE_RATE;
 }
 
 void PerfStats::BeginIPCProcessing() {
-    start_ipc_time = Clock::now();
+    // IPC calls are nested inside SVC handling. Only time IPC when its enclosing SVC was sampled,
+    // so the SVC-minus-IPC calculation keeps using a consistent sample.
+    auto& sample = timing_sample;
+    if (!sample.svc_active) {
+        sample.ipc_active = false;
+        return;
+    }
+
+    sample.ipc_active = true;
+    sample.ipc_start = Clock::now();
 }
 
 void PerfStats::EndIPCProcessing() {
-    accumulated_ipc_time += (Clock::now() - start_ipc_time);
+    auto& sample = timing_sample;
+    if (!sample.ipc_active) {
+        return;
+    }
+
+    sample.ipc_active = false;
+    accumulated_ipc_time += (Clock::now() - sample.ipc_start) * SVC_SAMPLE_RATE;
 }
 
 void PerfStats::BeginGPUProcessing() {
-    start_gpu_time = Clock::now();
+    // GPU command execution is nested inside HLE IPC; sample it with the same SVC/IPC pair so
+    // time_hle_ipc = accumulated_ipc_time - accumulated_gpu_time stays consistent.
+    auto& sample = timing_sample;
+    if (!sample.ipc_active) {
+        sample.gpu_active = false;
+        return;
+    }
+
+    sample.gpu_active = true;
+    sample.gpu_start = Clock::now();
 }
 
 void PerfStats::EndGPUProcessing() {
-    accumulated_gpu_time += (Clock::now() - start_gpu_time);
+    auto& sample = timing_sample;
+    if (!sample.gpu_active) {
+        return;
+    }
+
+    sample.gpu_active = false;
+    accumulated_gpu_time += (Clock::now() - sample.gpu_start) * SVC_SAMPLE_RATE;
 }
 
 void PerfStats::StartSwap() {

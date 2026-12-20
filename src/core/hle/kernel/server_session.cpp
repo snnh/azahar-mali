@@ -106,8 +106,14 @@ Result ServerSession::HandleSyncRequest(std::shared_ptr<Thread> thread) {
         kernel.memory.ReadBlock(*current_process, thread->GetCommandBufferAddress(), cmd_buf.data(),
                                 cmd_buf.size() * sizeof(u32));
 
-        auto context =
-            std::make_shared<Kernel::HLERequestContext>(kernel, SharedFrom(this), thread);
+        std::shared_ptr<Kernel::HLERequestContext> context;
+        if (kernel.cached_request_context && kernel.cached_request_context.use_count() == 1) {
+            context = std::move(kernel.cached_request_context);
+            context->ResetForRequest(SharedFrom(this), thread);
+        } else {
+            context =
+                std::make_shared<Kernel::HLERequestContext>(kernel, SharedFrom(this), thread);
+        }
         context->PopulateFromIncomingCommandBuffer(cmd_buf.data(), current_process);
 
         hle_handler->HandleSyncRequest(*context);
@@ -121,6 +127,12 @@ Result ServerSession::HandleSyncRequest(std::shared_ptr<Thread> thread) {
             context->WriteToOutgoingCommandBuffer(cmd_buf.data(), *current_process);
             kernel.memory.WriteBlock(*current_process, thread->GetCommandBufferAddress(),
                                      cmd_buf.data(), cmd_buf.size() * sizeof(u32));
+        }
+
+        // If no deferred/async callback kept the context alive, retain it for the next request.
+        if (context.use_count() == 1) {
+            context->PrepareForReuse();
+            kernel.cached_request_context = std::move(context);
         }
     }
 

@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <array>
 #include <bit>
 #include <functional>
 #include "common/common_types.h"
@@ -550,10 +551,29 @@ const std::array thumb32_matchers{
 namespace Core {
 
 u64 TicksForInstruction(bool is_thumb, u32 instruction) {
+    // Translation calls this once per guest instruction. A tiny per-thread direct-mapped cache
+    // avoids repeating the matcher scan for the common instruction encodings without changing
+    // the cycle model.
+    struct CacheEntry {
+        u32 instruction = 0;
+        u64 ticks = 0;
+        u8 thumb = 0;
+        u8 valid = 0;
+    };
+    static constexpr std::size_t cache_size = 4096;
+    thread_local std::array<CacheEntry, cache_size> cache{};
+
+    const u32 hash = instruction ^ (instruction >> 16) ^ (is_thumb ? 0x9E3779B9u : 0u);
+    CacheEntry& entry = cache[hash & (cache_size - 1)];
+    if (entry.valid && entry.thumb == (is_thumb ? 1 : 0) && entry.instruction == instruction) {
+        return entry.ticks;
+    }
+
     const auto matches_instruction = [instruction](const auto& matcher) {
         return (instruction & matcher.mask) == matcher.expect;
     };
 
+    u64 ticks = 1;
     if (is_thumb) {
         // dynarmic passes 16-bit Thumb instructions zero-extended and 32-bit ones
         // (BL/BLX prefix+suffix pairs on ARMv6) with the first halfword in the
@@ -562,23 +582,27 @@ u64 TicksForInstruction(bool is_thumb, u32 instruction) {
             auto iter =
                 std::find_if(thumb32_matchers.begin(), thumb32_matchers.end(), matches_instruction);
             if (iter != thumb32_matchers.end()) {
-                return iter->fn(instruction);
+                ticks = iter->fn(instruction);
             }
-            return 1;
+        } else {
+            auto iter =
+                std::find_if(thumb16_matchers.begin(), thumb16_matchers.end(), matches_instruction);
+            if (iter != thumb16_matchers.end()) {
+                ticks = iter->fn(instruction);
+            }
         }
-        auto iter =
-            std::find_if(thumb16_matchers.begin(), thumb16_matchers.end(), matches_instruction);
-        if (iter != thumb16_matchers.end()) {
-            return iter->fn(instruction);
+    } else {
+        auto iter = std::find_if(arm_matchers.begin(), arm_matchers.end(), matches_instruction);
+        if (iter != arm_matchers.end()) {
+            ticks = iter->fn(instruction);
         }
-        return 1;
     }
 
-    auto iter = std::find_if(arm_matchers.begin(), arm_matchers.end(), matches_instruction);
-    if (iter != arm_matchers.end()) {
-        return iter->fn(instruction);
-    }
-    return 1;
+    entry.instruction = instruction;
+    entry.ticks = ticks;
+    entry.thumb = is_thumb ? 1 : 0;
+    entry.valid = 1;
+    return ticks;
 }
 
 } // namespace Core

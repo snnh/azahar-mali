@@ -798,6 +798,21 @@ private:
     friend class boost::serialization::access;
 };
 
+namespace {
+
+const std::shared_ptr<SVC_SyncCallback>& GetSyncCallback(bool do_output) {
+    static const auto no_output_callback = std::make_shared<SVC_SyncCallback>(false);
+    static const auto output_callback = std::make_shared<SVC_SyncCallback>(true);
+    return do_output ? output_callback : no_output_callback;
+}
+
+const std::shared_ptr<SVC_IPCCallback>& GetIPCCallback(Core::System& system) {
+    static const auto callback = std::make_shared<SVC_IPCCallback>(system);
+    return callback;
+}
+
+} // namespace
+
 /// Wait for a handle to synchronize, timeout after the specified nanoseconds
 Result SVC::WaitSynchronization1(Handle handle, s64 nano_seconds) {
     auto object = kernel.GetCurrentProcess()->handle_table.Get<WaitObject>(handle);
@@ -817,7 +832,7 @@ Result SVC::WaitSynchronization1(Handle handle, s64 nano_seconds) {
         // Create an event to wake the thread up after the specified nanosecond delay has passed
         thread->WakeAfterDelay(nano_seconds);
 
-        thread->wakeup_callback = std::make_shared<SVC_SyncCallback>(false);
+        thread->wakeup_callback = GetSyncCallback(false);
 
         system.PrepareReschedule();
 
@@ -887,7 +902,7 @@ Result SVC::WaitSynchronizationN(s32* out, VAddr handles_address, s32 handle_cou
         // Create an event to wake the thread up after the specified nanosecond delay has passed
         thread->WakeAfterDelay(nano_seconds);
 
-        thread->wakeup_callback = std::make_shared<SVC_SyncCallback>(false);
+        thread->wakeup_callback = GetSyncCallback(false);
 
         system.PrepareReschedule();
 
@@ -933,7 +948,7 @@ Result SVC::WaitSynchronizationN(s32* out, VAddr handles_address, s32 handle_cou
         // Create an event to wake the thread up after the specified nanosecond delay has passed
         thread->WakeAfterDelay(nano_seconds);
 
-        thread->wakeup_callback = std::make_shared<SVC_SyncCallback>(true);
+        thread->wakeup_callback = GetSyncCallback(true);
 
         system.PrepareReschedule();
 
@@ -1068,7 +1083,7 @@ Result SVC::ReplyAndReceive(s32* index, VAddr handles_address, s32 handle_count,
 
     thread->wait_objects = std::move(objects);
 
-    thread->wakeup_callback = std::make_shared<SVC_IPCCallback>(system);
+    thread->wakeup_callback = GetIPCCallback(system);
 
     system.PrepareReschedule();
 

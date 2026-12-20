@@ -19,6 +19,7 @@
 #include <vector>
 #include <boost/serialization/export.hpp>
 #include "common/common_types.h"
+#include "common/recursive_lock.h"
 #include "core/hle/kernel/memory.h"
 #include "core/hle/result.h"
 #include "core/memory.h"
@@ -48,6 +49,7 @@ namespace Kernel {
 
 class AddressArbiter;
 class Event;
+class HLERequestContext;
 class Mutex;
 class CodeSet;
 class Process;
@@ -316,7 +318,7 @@ public:
         return process_list;
     }
 
-    std::shared_ptr<Process> GetCurrentProcess() const;
+    const std::shared_ptr<Process>& GetCurrentProcess() const;
     void SetCurrentProcess(const std::shared_ptr<Process>& process);
     void SetCurrentProcessForCPU(const std::shared_ptr<Process>& process, u32 core_id);
 
@@ -378,7 +380,7 @@ public:
         return running_804MHz;
     }
 
-    std::recursive_mutex& GetHLELock() {
+    Common::RecursiveLock& GetHLELock() {
         return hle_lock;
     }
 
@@ -451,6 +453,9 @@ private:
     std::vector<std::shared_ptr<Process>> process_list;
 
     std::shared_ptr<Process> current_process;
+
+    /// One-slot cache for a synchronous HLE request context (empty while idle). Not serialized.
+    std::shared_ptr<HLERequestContext> cached_request_context;
     std::vector<std::shared_ptr<Process>> stored_processes;
 
     std::vector<std::unique_ptr<ThreadManager>> thread_managers;
@@ -472,7 +477,7 @@ private:
      * writes to the emulated memory is not protected by this mutex, and should be avoided in any
      * threads other than the CPU thread.
      */
-    std::recursive_mutex hle_lock;
+    Common::RecursiveLock hle_lock;
 
     /*
      * Flags non system module main threads to wait a bit before running. On real hardware,
@@ -482,6 +487,7 @@ private:
      */
     bool main_thread_extended_sleep = false;
 
+    friend class ServerSession;
     friend class boost::serialization::access;
     template <class Archive>
     void serialize(Archive& ar, const unsigned int);

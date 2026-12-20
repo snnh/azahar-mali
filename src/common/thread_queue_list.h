@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <deque>
 #include <tuple>
 #include <boost/serialization/deque.hpp>
@@ -28,9 +29,11 @@ struct ThreadQueueList {
 
     // Number of priority levels. (Valid levels are [0..NUM_QUEUES).)
     static constexpr Priority NUM_QUEUES = N;
+    static constexpr bool USE_BITMASK = (NUM_QUEUES <= 64);
 
     ThreadQueueList() {
         first = nullptr;
+        nonempty_mask = 0;
     }
 
     // Only for debugging, returns priority level.
@@ -45,7 +48,21 @@ struct ThreadQueueList {
         return -1;
     }
 
+    [[nodiscard]] bool empty() const {
+        if constexpr (USE_BITMASK) {
+            return nonempty_mask == 0;
+        }
+        return get_first() == T();
+    }
+
     [[nodiscard]] T get_first() const {
+        if constexpr (USE_BITMASK) {
+            if (nonempty_mask == 0) {
+                return T();
+            }
+            const Priority prio = static_cast<Priority>(std::countr_zero(nonempty_mask));
+            return queues[prio].data.front();
+        }
         const Queue* cur = first;
         while (cur != nullptr) {
             if (!cur->data.empty()) {
@@ -58,6 +75,19 @@ struct ThreadQueueList {
     }
 
     std::pair<Priority, T> pop_first() {
+        if constexpr (USE_BITMASK) {
+            if (nonempty_mask == 0) {
+                return {Priority(), T()};
+            }
+            const Priority prio = static_cast<Priority>(std::countr_zero(nonempty_mask));
+            Queue& q = queues[prio];
+            auto tmp = std::move(q.data.front());
+            q.data.pop_front();
+            if (q.data.empty()) {
+                nonempty_mask &= ~(u64{1} << prio);
+            }
+            return {prio, tmp};
+        }
         Queue* cur = first;
         while (cur != nullptr) {
             if (!cur->data.empty()) {
@@ -73,6 +103,22 @@ struct ThreadQueueList {
     }
 
     std::pair<Priority, T> pop_first_better(Priority priority) {
+        if constexpr (USE_BITMASK) {
+            const u64 better_mask = priority >= NUM_QUEUES
+                                        ? nonempty_mask
+                                        : (nonempty_mask & ((u64{1} << priority) - 1));
+            if (better_mask == 0) {
+                return {Priority(), T()};
+            }
+            const Priority prio = static_cast<Priority>(std::countr_zero(better_mask));
+            Queue& q = queues[prio];
+            auto tmp = std::move(q.data.front());
+            q.data.pop_front();
+            if (q.data.empty()) {
+                nonempty_mask &= ~(u64{1} << prio);
+            }
+            return {prio, tmp};
+        }
         Queue* cur = first;
         Queue* stop = &queues[priority];
         while (cur < stop) {
@@ -91,11 +137,17 @@ struct ThreadQueueList {
     void push_front(Priority priority, const T& thread_id) {
         Queue* cur = &queues[priority];
         cur->data.push_front(thread_id);
+        if constexpr (USE_BITMASK) {
+            nonempty_mask |= (u64{1} << priority);
+        }
     }
 
     void push_back(Priority priority, const T& thread_id) {
         Queue* cur = &queues[priority];
         cur->data.push_back(thread_id);
+        if constexpr (USE_BITMASK) {
+            nonempty_mask |= (u64{1} << priority);
+        }
     }
 
     void move(const T& thread_id, Priority old_priority, Priority new_priority) {
@@ -108,6 +160,11 @@ struct ThreadQueueList {
         Queue* const cur = &queues[priority];
         const auto iter = std::remove(cur->data.begin(), cur->data.end(), thread_id);
         cur->data.erase(iter, cur->data.end());
+        if constexpr (USE_BITMASK) {
+            if (cur->data.empty()) {
+                nonempty_mask &= ~(u64{1} << priority);
+            }
+        }
     }
 
     void rotate(Priority priority) {
@@ -122,6 +179,7 @@ struct ThreadQueueList {
     void clear() {
         queues.fill(Queue());
         first = nullptr;
+        nonempty_mask = 0;
     }
 
     [[nodiscard]] bool empty(Priority priority) const {
@@ -165,6 +223,8 @@ private:
 
     // The first queue that's ever been used.
     Queue* first;
+    // Bitmask of currently non-empty priority queues (derived state, rebuilt on load).
+    u64 nonempty_mask = 0;
     // The priority level queues of thread ids.
     std::array<Queue, NUM_QUEUES> queues;
 
@@ -205,10 +265,16 @@ private:
         s64 idx;
         ar >> idx;
         first = ToPointer(idx);
+        nonempty_mask = 0;
         for (std::size_t i = 0; i < NUM_QUEUES; i++) {
             ar >> idx;
             queues[i].next_nonempty = ToPointer(idx);
             ar >> queues[i].data;
+            if constexpr (USE_BITMASK) {
+                if (!queues[i].data.empty()) {
+                    nonempty_mask |= (u64{1} << i);
+                }
+            }
         }
     }
 

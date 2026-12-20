@@ -5,6 +5,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <mutex>
 #include <shared_mutex>
 #include <boost/serialization/array.hpp>
 #include <boost/serialization/base_object.hpp>
@@ -45,12 +47,23 @@ private:
  */
 class DirectRomFSReader : public RomFSReader {
 public:
-    DirectRomFSReader(std::unique_ptr<FileUtil::IOFileBase>&& file) : file(std::move(file)) {}
+    DirectRomFSReader(std::unique_ptr<FileUtil::IOFileBase>&& file)
+        : file(std::move(file)), cached_file_size(this->file->GetSize()) {}
 
     ~DirectRomFSReader() override = default;
 
     std::size_t GetSize() const override {
-        return file->GetSize();
+        std::size_t size = cached_file_size.load(std::memory_order_acquire);
+        if (size != 0) {
+            return size;
+        }
+        std::scoped_lock lock(size_mutex);
+        size = cached_file_size.load(std::memory_order_relaxed);
+        if (size == 0) {
+            size = file->GetSize();
+            cached_file_size.store(size, std::memory_order_release);
+        }
+        return size;
     }
 
     std::size_t ReadFile(std::size_t offset, std::size_t length, u8* buffer) override;
@@ -62,22 +75,37 @@ public:
 private:
     std::unique_ptr<FileUtil::IOFileBase> file;
 
-    // Total cache size: 128KB
-    static constexpr std::size_t cache_line_size = (1 << 13); // About 8KB
-    static constexpr std::size_t cache_line_count = 16;
+    // Total cache size: 8MB (1024 x 8KB pages)
+    static constexpr std::size_t cache_line_size = (1 << 13); // 8KB
+    static constexpr std::size_t cache_line_count = 1024;
 
-    Common::StaticLRUCache<std::size_t, std::array<u8, cache_line_size>, cache_line_count> cache;
-    // TODO(PabloMK7): Make cache thread safe, read the comment in CacheReady function.
-    // std::shared_mutex cache_mutex;
+    struct CachePage {
+        std::array<u8, cache_line_size> data;
+        std::size_t valid_size = 0;
+    };
+
+    Common::StaticLRUCache<std::size_t, CachePage, cache_line_count> cache;
+    // Protects only the in-memory LRU cache (never held across disk I/O so slow misses and big
+    // reads never block CacheReady() or cache hits).
+    mutable std::shared_mutex cache_mutex;
+    // Serializes underlying IOFileBase::ReadAtBytes for stateful wrappers (CryptoIOFile/Z3DS).
+    std::mutex io_mutex;
+    // IOFile::GetSize seek/tell is not thread-safe; RomFS files are immutable, so cache the size.
+    mutable std::mutex size_mutex;
+    mutable std::atomic<std::size_t> cached_file_size{0};
 
     DirectRomFSReader() = default;
 
-    std::size_t OffsetToPage(std::size_t offset) {
+    static std::size_t OffsetToPage(std::size_t offset) {
         return Common::AlignDown<std::size_t>(offset, cache_line_size);
     }
 
-    std::vector<std::pair<std::size_t, std::size_t>> BreakupRead(std::size_t offset,
-                                                                 std::size_t length);
+    struct SmallSegments {
+        std::array<std::pair<std::size_t, std::size_t>, 2> items{};
+        std::size_t count = 0;
+    };
+
+    static SmallSegments BreakupSmallRead(std::size_t offset, std::size_t length);
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {

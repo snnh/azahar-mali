@@ -6,9 +6,13 @@
 
 #include <array>
 #include <bitset>
+#include <sstream>
 #include <string>
+#include <boost/archive/binary_iarchive.hpp>
+#include <boost/archive/binary_oarchive.hpp>
 #include "common/file_util.h"
 #include "core/core.h"
+#include "common/thread_queue_list.h"
 #include "core/core_timing.h"
 
 // Numbers are chosen randomly to make sure the correct one is given.
@@ -194,6 +198,89 @@ TEST_CASE("CoreTiming[ChainScheduling]", "[core]") {
     timing.GetTimer(0)->SetNextSlice(); // cb_rs
     REQUIRE(0 == reschedules);
     REQUIRE(MAX_SLICE_LENGTH == timing.GetTimer(0)->GetDowncount());
+}
+
+TEST_CASE("CoreTiming[AdvanceFastMatchesAdvance]", "[core]") {
+    Core::Timing timing(1, 100);
+    int fired = 0;
+    s64 last_late = -1;
+    Core::TimingEventType* cb = timing.RegisterEvent(
+        "fast_cb", [&](std::uintptr_t, int cycles_late) {
+            ++fired;
+            last_late = cycles_late;
+        });
+
+    auto timer = timing.GetTimer(0);
+    timer->Advance();
+    timer->SetNextSlice(1000);
+    timing.ScheduleEvent(500, cb, 0, 0);
+
+    // Advance partway: no event due yet.
+    timer->AddTicks(300);
+    REQUIRE_FALSE(timer->AdvanceFast());
+    REQUIRE(fired == 0);
+
+    // Idle through the rest of the 200-tick window to reach the event.
+    timer->SetNextSlice(200);
+    timer->Idle();
+    REQUIRE(timer->GetIdleTicks() == 200);
+    REQUIRE(timer->AdvanceFast());
+    REQUIRE(timer->GetIdleTicks() == 0);
+    REQUIRE(fired == 0);
+    timer->FireDueEvents();
+    REQUIRE(fired == 1);
+    REQUIRE(last_late == 0);
+}
+
+TEST_CASE("ThreadQueueList[BitmaskPriorityAndSerialization]", "[core]") {
+    Common::ThreadQueueList<int, 64> q;
+    REQUIRE(q.empty());
+    REQUIRE(q.get_first() == 0);
+    REQUIRE(q.pop_first().second == 0);
+    REQUIRE(q.pop_first_better(0).second == 0);
+    REQUIRE(q.pop_first_better(63).second == 0);
+
+    q.prepare(63);
+    q.push_back(63, 100);
+    q.prepare(0);
+    q.push_back(0, 1);
+    q.prepare(24);
+    q.push_back(24, 24);
+    q.push_front(24, 23);
+
+    REQUIRE_FALSE(q.empty());
+    REQUIRE(q.get_first() == 1);
+    REQUIRE(q.pop_first_better(0).second == 0);
+    auto [p0, v0] = q.pop_first_better(1);
+    REQUIRE(p0 == 0);
+    REQUIRE(v0 == 1);
+    REQUIRE(q.get_first() == 23);
+
+    q.move(100, 63, 10);
+    REQUIRE(q.get_first() == 100);
+
+    std::stringstream ss;
+    {
+        boost::archive::binary_oarchive oa(ss);
+        oa << q;
+    }
+    Common::ThreadQueueList<int, 64> loaded;
+    {
+        boost::archive::binary_iarchive ia(ss);
+        ia >> loaded;
+    }
+    REQUIRE_FALSE(loaded.empty());
+    REQUIRE(loaded.get_first() == 100);
+    REQUIRE(loaded.pop_first_better(24) == std::pair<unsigned int, int>{10u, 100});
+    REQUIRE(loaded.pop_first() == std::pair<unsigned int, int>{24u, 23});
+    REQUIRE(loaded.pop_first() == std::pair<unsigned int, int>{24u, 24});
+    REQUIRE(loaded.empty());
+    REQUIRE(loaded.get_first() == 0);
+
+    q.remove(10, 100);
+    q.remove(24, 23);
+    q.remove(24, 24);
+    REQUIRE(q.empty());
 }
 
 // TODO: Add tests for multiple timers

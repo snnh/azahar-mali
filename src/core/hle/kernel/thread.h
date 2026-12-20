@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <span>
 #include <string>
@@ -417,6 +418,10 @@ public:
     /// Set by the GDB stub when this thread should execute a single instruction the next time it
     /// is scheduled, instead of running a full slice. Temp debugger state, so it is not serialized.
     bool gdb_single_step = false;
+
+    /// True if WakeAfterDelay() may have scheduled a ThreadWakeupEventType for this thread that
+    /// has not yet been unscheduled. Not serialized; conservatively set to true on savestate load.
+    std::atomic<bool> has_wakeup_event{false};
 
 private:
     ThreadManager& thread_manager;

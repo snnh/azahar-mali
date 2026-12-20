@@ -131,11 +131,28 @@ HLERequestContext::HLERequestContext() : kernel(Core::Global<KernelSystem>()) {}
 
 HLERequestContext::HLERequestContext(KernelSystem& kernel, std::shared_ptr<ServerSession> session,
                                      std::shared_ptr<Thread> thread)
-    : kernel(kernel), session(std::move(session)), thread(thread) {
-    cmd_buf[0] = 0;
+    : kernel(kernel) {
+    ResetForRequest(std::move(session), std::move(thread));
 }
 
 HLERequestContext::~HLERequestContext() = default;
+
+void HLERequestContext::ResetForRequest(std::shared_ptr<ServerSession> new_session,
+                                        std::shared_ptr<Thread> new_thread) {
+    cmd_buf.fill(0);
+    session = std::move(new_session);
+    thread = std::move(new_thread);
+    request_handles.clear();
+    for (auto& buffer : static_buffers) {
+        buffer.clear();
+    }
+    request_mapped_buffers.clear();
+    translation_error.clear();
+}
+
+void HLERequestContext::PrepareForReuse() {
+    ResetForRequest(nullptr, nullptr);
+}
 
 void ThrowUnexpectedDescriptor(const char* expected, u32 descriptor) {
     throw MalformedRequest(

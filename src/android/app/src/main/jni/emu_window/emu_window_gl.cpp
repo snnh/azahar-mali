@@ -153,6 +153,8 @@ bool EmuWindow_Android_OpenGL::CreateWindowSurface() {
 }
 
 void EmuWindow_Android_OpenGL::DestroyWindowSurface() {
+    surface_current = false;
+    current_swap_interval = -1;
     if (!egl_surface) {
         return;
     }
@@ -244,10 +246,20 @@ void EmuWindow_Android_OpenGL::TryPresenting() {
         }
         return;
     }
-    eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context);
-    surface_current = true;
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    eglSwapInterval(egl_display, Settings::values.use_vsync ? 1 : 0);
+    if (!surface_current) {
+        if (eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context) != EGL_TRUE) {
+            return;
+        }
+        surface_current = true;
+        current_swap_interval = -1;
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    }
+    const int swap_interval = Settings::values.use_vsync ? 1 : 0;
+    if (swap_interval != current_swap_interval) {
+        if (eglSwapInterval(egl_display, swap_interval)) {
+            current_swap_interval = swap_interval;
+        }
+    }
     system.GPU().Renderer().TryPresent(0, is_secondary);
     eglSwapBuffers(egl_display, egl_surface);
 }

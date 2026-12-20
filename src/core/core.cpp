@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <array>
 #include <stdexcept>
 #include <utility>
 #include <boost/serialization/array.hpp>
@@ -254,14 +255,12 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     // Reschedule work that would immediately be followed by the normal synchronized round.
     const u64 global_ticks = timing->GetGlobalTicks();
     s64 max_delay = 0;
-    ARM_Interface* current_core_to_execute = nullptr;
     for (const auto& cpu_core : cpu_cores) {
         const u64 core_ticks = cpu_core->GetTimer().GetTicks();
         if (core_ticks < global_ticks) {
             const s64 delay = static_cast<s64>(global_ticks - core_ticks);
             if (max_delay < delay) {
                 max_delay = delay;
-                current_core_to_execute = cpu_core.get();
             }
         }
     }
@@ -271,75 +270,138 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     // performance. Thus we don't sync delays below min_delay
     static constexpr s64 min_delay = 100;
     if (max_delay > min_delay) {
-        // Advance lagging cores to the global time now that a catch-up is actually required.
+        // Advance lagging cores and prefer catching up a busy core before any idle lagging core
+        // so idle cores never jump ahead of a busy core that may wake them.
+        ARM_Interface* best_busy_core = nullptr;
+        Kernel::Thread* best_busy_thread = nullptr;
+        s64 best_busy_delay = 0;
         for (auto& cpu_core : cpu_cores) {
-            const u64 core_ticks = cpu_core->GetTimer().GetTicks();
-            if (core_ticks < global_ticks) {
-                const s64 delay = static_cast<s64>(global_ticks - core_ticks);
+            auto& timer = cpu_core->GetTimer();
+            if (timer.GetTicks() >= global_ticks) {
+                continue;
+            }
+            if (timer.AdvanceFast()) {
                 running_core = cpu_core.get();
                 kernel->SetRunningCPU(running_core);
-                cpu_core->GetTimer().Advance();
-                cpu_core->PrepareReschedule();
-                kernel->GetThreadManager(cpu_core->GetID()).Reschedule();
-                cpu_core->GetTimer().SetNextSlice(delay);
+                timer.FireDueEvents();
             }
-        }
-        LOG_TRACE(Core_ARM11, "Core {} running (delayed) for {} ticks",
-                  current_core_to_execute->GetID(),
-                  current_core_to_execute->GetTimer().GetDowncount());
-        if (running_core != current_core_to_execute) {
-            running_core = current_core_to_execute;
-            kernel->SetRunningCPU(running_core);
-        }
-        Kernel::Thread* thread = kernel->GetCurrentThreadManager().GetCurrentThread();
-        if (thread == nullptr) {
-            LOG_TRACE(Core_ARM11, "Core {} idling", current_core_to_execute->GetID());
-            current_core_to_execute->GetTimer().Idle();
-            PrepareReschedule();
-        } else {
-            ExecuteCore(*current_core_to_execute, thread, tight_loop);
-        }
-        Reschedule();
-    } else {
-        // Now all cores are at the same global time. So we will run them one after the other
-        // with a max slice that is the minimum of all max slices of all cores
-        // TODO: Make special check for idle since we can easily revert the time of idle cores
-        s64 max_slice = Timing::MAX_SLICE_LENGTH;
-        for (const auto& cpu_core : cpu_cores) {
-            running_core = cpu_core.get();
-            kernel->SetRunningCPU(running_core);
-            cpu_core->GetTimer().Advance();
             auto& thread_manager = kernel->GetThreadManager(cpu_core->GetID());
-            // An idle core with an empty ready queue has nothing to switch to; rescheduling it
-            // only does redundant work every round.
             if (thread_manager.GetCurrentThread() != nullptr ||
                 thread_manager.HaveReadyThreads()) {
+                running_core = cpu_core.get();
+                kernel->SetRunningCPU(running_core);
                 cpu_core->PrepareReschedule();
                 thread_manager.Reschedule();
             }
-            max_slice = std::min(max_slice, cpu_core->GetTimer().GetMaxSliceLength());
+            Kernel::Thread* thread = thread_manager.GetCurrentThread();
+            if (thread != nullptr) {
+                const s64 delay = static_cast<s64>(global_ticks - timer.GetTicks());
+                if (best_busy_core == nullptr || delay > best_busy_delay) {
+                    best_busy_delay = delay;
+                    best_busy_core = cpu_core.get();
+                    best_busy_thread = thread;
+                }
+            }
         }
-        for (auto& cpu_core : cpu_cores) {
-            cpu_core->GetTimer().SetNextSlice(max_slice);
-            auto start_ticks = cpu_core->GetTimer().GetTicks();
+
+        if (best_busy_core != nullptr && best_busy_delay == max_delay) {
+            best_busy_core->GetTimer().SetNextSlice(best_busy_delay);
+            LOG_TRACE(Core_ARM11, "Core {} running (delayed) for {} ticks", best_busy_core->GetID(),
+                      best_busy_core->GetTimer().GetDowncount());
+            running_core = best_busy_core;
+            kernel->SetRunningCPU(running_core);
+            ExecuteCore(*best_busy_core, best_busy_thread, tight_loop);
+            Reschedule();
+        } else {
+            // Advance lagging idle cores together up to the earliest next timer event among them,
+            // capped at global_ticks (and at any busy lagging core's ticks so idle cores never
+            // jump ahead of a busy core).
+            u64 target_ticks =
+                best_busy_core != nullptr ? best_busy_core->GetTimer().GetTicks() : global_ticks;
+            for (const auto& cpu_core : cpu_cores) {
+                const auto& timer = cpu_core->GetTimer();
+                const u64 core_ticks = timer.GetTicks();
+                if (core_ticks < target_ticks) {
+                    const u64 next_limit =
+                        core_ticks + static_cast<u64>(timer.GetMaxSliceLength());
+                    target_ticks = std::min(target_ticks, next_limit);
+                }
+            }
+            for (auto& cpu_core : cpu_cores) {
+                auto& timer = cpu_core->GetTimer();
+                const u64 core_ticks = timer.GetTicks();
+                if (core_ticks >= target_ticks ||
+                    kernel->GetThreadManager(cpu_core->GetID()).GetCurrentThread() != nullptr) {
+                    continue;
+                }
+                const s64 step = static_cast<s64>(target_ticks - core_ticks);
+                timer.SetNextSlice(step);
+                LOG_TRACE(Core_ARM11, "Core {} idling (delayed) for {} ticks", cpu_core->GetID(),
+                          timer.GetDowncount());
+                timer.Idle();
+            }
+        }
+    } else {
+        // Now all cores are at the same global time. Advance timers and determine the round's
+        // upper bound max_slice, skipping SetRunningCPU + Reschedule on idle cores with empty
+        // ready queues.
+        ASSERT(cpu_cores.size() <= 4);
+        std::array<Kernel::Thread*, 4> round_threads{};
+        s64 max_slice = Timing::MAX_SLICE_LENGTH;
+        for (std::size_t i = 0; i < cpu_cores.size(); ++i) {
+            auto& cpu_core = cpu_cores[i];
+            auto& timer = cpu_core->GetTimer();
+            if (timer.AdvanceFast()) {
+                running_core = cpu_core.get();
+                kernel->SetRunningCPU(running_core);
+                timer.FireDueEvents();
+            }
+            auto& thread_manager = kernel->GetThreadManager(cpu_core->GetID());
+            if (thread_manager.GetCurrentThread() != nullptr ||
+                thread_manager.HaveReadyThreads()) {
+                running_core = cpu_core.get();
+                kernel->SetRunningCPU(running_core);
+                cpu_core->PrepareReschedule();
+                thread_manager.Reschedule();
+            }
+            round_threads[i] = thread_manager.GetCurrentThread();
+            max_slice = std::min(max_slice, timer.GetMaxSliceLength());
+        }
+
+        // Run busy cores first so an early SVC/yield on a busy core shrinks max_slice before idle
+        // cores advance, preventing idle cores from jumping ahead of busy cores and triggering
+        // needless catch-up iterations (and ensuring threads woken on idle cores wake promptly).
+        for (std::size_t i = 0; i < cpu_cores.size(); ++i) {
+            Kernel::Thread* thread = round_threads[i];
+            if (thread == nullptr) {
+                continue;
+            }
+            auto& cpu_core = cpu_cores[i];
+            auto& timer = cpu_core->GetTimer();
+            timer.SetNextSlice(max_slice);
+            const u64 start_ticks = timer.GetTicks();
             LOG_TRACE(Core_ARM11, "Core {} running for {} ticks", cpu_core->GetID(),
-                      cpu_core->GetTimer().GetDowncount());
+                      timer.GetDowncount());
             running_core = cpu_core.get();
             kernel->SetRunningCPU(running_core);
-            // If we don't have a currently active thread then don't execute instructions,
-            // instead advance to the next event and try to yield to the next thread
-            Kernel::Thread* thread = kernel->GetCurrentThreadManager().GetCurrentThread();
-            if (thread == nullptr) {
-                LOG_TRACE(Core_ARM11, "Core {} idling", cpu_core->GetID());
-                cpu_core->GetTimer().Idle();
-                PrepareReschedule();
-            } else {
-                // In the rare case the break flag is set (due to exception thrown)
-                // there is probably no need to adjust the timer accordingly.
-                ExecuteCore(*cpu_core, thread, tight_loop);
-            }
-            max_slice = cpu_core->GetTimer().GetTicks() - start_ticks;
+            // In the rare case the break flag is set (due to exception thrown)
+            // there is probably no need to adjust the timer accordingly.
+            ExecuteCore(*cpu_core, thread, tight_loop);
+            max_slice = static_cast<s64>(timer.GetTicks() - start_ticks);
             Reschedule();
+        }
+
+        // Advance idle cores by the resulting max_slice. Idle() only advances downcount and cannot
+        // wake threads, so SetRunningCPU / PrepareReschedule / Reschedule are not needed here.
+        for (std::size_t i = 0; i < cpu_cores.size(); ++i) {
+            if (round_threads[i] != nullptr) {
+                continue;
+            }
+            auto& cpu_core = cpu_cores[i];
+            auto& timer = cpu_core->GetTimer();
+            timer.SetNextSlice(max_slice);
+            LOG_TRACE(Core_ARM11, "Core {} idling", cpu_core->GetID());
+            timer.Idle();
         }
     }
 
