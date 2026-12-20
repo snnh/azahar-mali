@@ -529,6 +529,18 @@ void ThreadManager::Reschedule() {
         return;
     }
 
+    // The thread that ran goes on. PopNextReadyThread returns the current thread when no
+    // higher-priority thread is ready; switching from a thread to itself used to save and reload
+    // its whole context and cycle it through the ready queue for nothing. Keep the side effects
+    // a real switch has: clear the exclusive monitor, note the last running time and cancel any
+    // outstanding wakeup event for this thread.
+    if (next == cur) {
+        cpu->ClearExclusiveState();
+        cur->last_running_ticks = cpu->GetTimer().GetTicks();
+        kernel.timing.UnscheduleEvent(ThreadWakeupEventType, cur->thread_id);
+        return;
+    }
+
     SwitchContext(next);
 }
 

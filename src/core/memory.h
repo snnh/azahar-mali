@@ -661,7 +661,10 @@ public:
     void RasterizerMarkRegionCached(PAddr start, u32 size, bool cached);
 
     /// For a rasterizer-accessible PAddr, gets a list of all possible VAddr
-    std::vector<VAddr> PhysicalToVirtualAddressForRasterizer(PAddr addr);
+    /// Fills out with the virtual addresses mapping the physical address for the rasterizer and
+    /// returns how many were written (0 on an unsupported address). Uses a caller supplied
+    /// buffer so the rasterizer cache marker loop does not allocate a vector for every page.
+    u32 PhysicalToVirtualAddressForRasterizer(PAddr addr, std::array<VAddr, 2>& out);
 
     /// Gets a pointer to the memory region beginning at the specified physical address.
     u8* GetPhysicalPointer(PAddr address);

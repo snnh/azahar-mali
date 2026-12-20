@@ -356,7 +356,7 @@ public:
                 backend.Flush();
             });
         } else {
-            message_queue.EmplaceWait(new_entry);
+            message_queue.EmplaceWait(std::move(new_entry));
         }
     }
 
@@ -593,6 +593,16 @@ bool SetRegexFilter(const std::string& regex) {
 
 void SetColorConsoleBackendEnabled(bool enabled) {
     Impl::Instance().SetColorConsoleBackendEnabled(enabled);
+}
+
+bool IsLevelEnabled(Class log_class, Level log_level) {
+    if (initialization_in_progress_suppress_logging && log_level < Level::Critical) [[unlikely]] {
+        return false;
+    }
+    if (logging_initialized) [[likely]] {
+        return Impl::Instance().GetFilter().CheckMessage(log_class, log_level);
+    }
+    return true;
 }
 
 void FmtLogMessageImpl(Class log_class, Level log_level, const char* filename,

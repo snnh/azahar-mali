@@ -203,6 +203,12 @@ public:
 
         s64 GetDowncount() const;
 
+        /// Number of instruction ticks (in the units Dynarmic counts and hands back through
+        /// AddTicks) that consume the rest of this slice. Equals the downcount at the console's
+        /// own clock; with a CPU clock scale the two differ, and returning the raw downcount
+        /// would make a run return with time left and turn one slice into many short runs.
+        u64 GetInstructionTicksLeft() const;
+
         void ForceExceptionCheck(s64 cycles);
 
         void MoveEvents();

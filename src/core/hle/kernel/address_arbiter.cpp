@@ -116,7 +116,7 @@ void AddressArbiter::WakeUp(ThreadWakeupReason reason, std::shared_ptr<Thread> t
 };
 
 Result AddressArbiter::ArbitrateAddress(std::shared_ptr<Thread> thread, ArbitrationType type,
-                                        VAddr address, s32 value, u64 nanoseconds) {
+                                        VAddr address, s32 value, u64 nanoseconds, bool* waited) {
     switch (type) {
 
     // Signal thread(s) waiting for arbitrate address...
@@ -146,6 +146,9 @@ Result AddressArbiter::ArbitrateAddress(std::shared_ptr<Thread> thread, Arbitrat
     case ArbitrationType::WaitIfLessThan:
         if ((s32)kernel.memory.Read32(address) < value) {
             WaitThread(std::move(thread), address);
+            if (waited) {
+                *waited = true;
+            }
         }
         break;
     case ArbitrationType::WaitIfLessThanWithTimeout:
@@ -153,6 +156,9 @@ Result AddressArbiter::ArbitrateAddress(std::shared_ptr<Thread> thread, Arbitrat
             thread->wakeup_callback = timeout_callback;
             thread->WakeAfterDelay(nanoseconds);
             WaitThread(std::move(thread), address);
+            if (waited) {
+                *waited = true;
+            }
         }
         break;
     case ArbitrationType::DecrementAndWaitIfLessThan: {
@@ -161,6 +167,9 @@ Result AddressArbiter::ArbitrateAddress(std::shared_ptr<Thread> thread, Arbitrat
             // Only change the memory value if the thread should wait
             kernel.memory.Write32(address, (s32)memory_value - 1);
             WaitThread(std::move(thread), address);
+            if (waited) {
+                *waited = true;
+            }
         }
         break;
     }
@@ -172,6 +181,9 @@ Result AddressArbiter::ArbitrateAddress(std::shared_ptr<Thread> thread, Arbitrat
             thread->wakeup_callback = timeout_callback;
             thread->WakeAfterDelay(nanoseconds);
             WaitThread(std::move(thread), address);
+            if (waited) {
+                *waited = true;
+            }
         }
         break;
     }

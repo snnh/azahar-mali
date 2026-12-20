@@ -51,7 +51,7 @@ public:
     std::string name; ///< Name of address arbiter object (optional)
 
     Result ArbitrateAddress(std::shared_ptr<Thread> thread, ArbitrationType type, VAddr address,
-                            s32 value, u64 nanoseconds);
+                            s32 value, u64 nanoseconds, bool* waited = nullptr);
 
     class Callback;
 

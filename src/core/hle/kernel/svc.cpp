@@ -1137,12 +1137,18 @@ Result SVC::ArbitrateAddress(Handle handle, u32 address, u32 type, u32 value, s6
         kernel.GetCurrentProcess()->handle_table.Get<AddressArbiter>(handle);
     R_UNLESS(arbiter, ResultInvalidHandle);
 
+    bool waited = false;
     auto res =
         arbiter->ArbitrateAddress(SharedFrom(kernel.GetCurrentThreadManager().GetCurrentThread()),
-                                  static_cast<ArbitrationType>(type), address, value, nanoseconds);
+                                  static_cast<ArbitrationType>(type), address, value, nanoseconds,
+                                  &waited);
 
-    // TODO(Subv): Identify in which specific cases this call should cause a reschedule.
-    system.PrepareReschedule();
+    // Waking a thread already triggers a reschedule from ResumeFromWait. Only a thread that
+    // actually goes to sleep needs one here; spurious Signal calls that wake nobody used to halt
+    // the JIT and force a extra scheduler round.
+    if (waited) {
+        system.PrepareReschedule();
+    }
     return res;
 }
 

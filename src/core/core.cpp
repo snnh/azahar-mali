@@ -148,13 +148,14 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
 
     Signal signal{Signal::None};
     u32 param{};
-    {
+    if (has_pending_signal.load(std::memory_order_acquire)) [[unlikely]] {
         std::scoped_lock lock{signal_mutex};
         if (current_signal != Signal::None) {
             signal = current_signal;
             param = signal_param;
             current_signal = Signal::None;
         }
+        has_pending_signal.store(false, std::memory_order_relaxed);
     }
     switch (signal) {
     case Signal::Reset: {
@@ -248,19 +249,16 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
 
     // All cores should have executed the same amount of ticks. If this is not the case an event was
     // scheduled with a cycles_into_future smaller then the current downcount.
-    // So we have to get those cores to the same global time first
-    u64 global_ticks = timing->GetGlobalTicks();
+    // So we have to get those cores to the same global time first.
+    // Scan read-only first so small JIT overshoots (<= min_delay) don't pay Advance +
+    // Reschedule work that would immediately be followed by the normal synchronized round.
+    const u64 global_ticks = timing->GetGlobalTicks();
     s64 max_delay = 0;
     ARM_Interface* current_core_to_execute = nullptr;
-    for (auto& cpu_core : cpu_cores) {
-        if (cpu_core->GetTimer().GetTicks() < global_ticks) {
-            s64 delay = global_ticks - cpu_core->GetTimer().GetTicks();
-            running_core = cpu_core.get();
-            kernel->SetRunningCPU(running_core);
-            cpu_core->GetTimer().Advance();
-            cpu_core->PrepareReschedule();
-            kernel->GetThreadManager(cpu_core->GetID()).Reschedule();
-            cpu_core->GetTimer().SetNextSlice(delay);
+    for (const auto& cpu_core : cpu_cores) {
+        const u64 core_ticks = cpu_core->GetTimer().GetTicks();
+        if (core_ticks < global_ticks) {
+            const s64 delay = static_cast<s64>(global_ticks - core_ticks);
             if (max_delay < delay) {
                 max_delay = delay;
                 current_core_to_execute = cpu_core.get();
@@ -273,6 +271,19 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     // performance. Thus we don't sync delays below min_delay
     static constexpr s64 min_delay = 100;
     if (max_delay > min_delay) {
+        // Advance lagging cores to the global time now that a catch-up is actually required.
+        for (auto& cpu_core : cpu_cores) {
+            const u64 core_ticks = cpu_core->GetTimer().GetTicks();
+            if (core_ticks < global_ticks) {
+                const s64 delay = static_cast<s64>(global_ticks - core_ticks);
+                running_core = cpu_core.get();
+                kernel->SetRunningCPU(running_core);
+                cpu_core->GetTimer().Advance();
+                cpu_core->PrepareReschedule();
+                kernel->GetThreadManager(cpu_core->GetID()).Reschedule();
+                cpu_core->GetTimer().SetNextSlice(delay);
+            }
+        }
         LOG_TRACE(Core_ARM11, "Core {} running (delayed) for {} ticks",
                   current_core_to_execute->GetID(),
                   current_core_to_execute->GetTimer().GetDowncount());
@@ -298,8 +309,14 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
             running_core = cpu_core.get();
             kernel->SetRunningCPU(running_core);
             cpu_core->GetTimer().Advance();
-            cpu_core->PrepareReschedule();
-            kernel->GetThreadManager(cpu_core->GetID()).Reschedule();
+            auto& thread_manager = kernel->GetThreadManager(cpu_core->GetID());
+            // An idle core with an empty ready queue has nothing to switch to; rescheduling it
+            // only does redundant work every round.
+            if (thread_manager.GetCurrentThread() != nullptr ||
+                thread_manager.HaveReadyThreads()) {
+                cpu_core->PrepareReschedule();
+                thread_manager.Reschedule();
+            }
             max_slice = std::min(max_slice, cpu_core->GetTimer().GetMaxSliceLength());
         }
         for (auto& cpu_core : cpu_cores) {
@@ -365,6 +382,7 @@ bool System::SendSignal(System::Signal signal, u32 param) {
     }
     current_signal = signal;
     signal_param = param;
+    has_pending_signal.store(true, std::memory_order_release);
     return true;
 }
 

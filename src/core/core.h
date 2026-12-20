@@ -597,8 +597,9 @@ private:
     u64 title_id;
 
     std::mutex signal_mutex;
-    Signal current_signal;
-    u32 signal_param;
+    std::atomic_bool has_pending_signal{};
+    Signal current_signal = Signal::None;
+    u32 signal_param = 0;
 
     std::function<bool()> mic_permission_func;
     bool mic_permission_granted = false;

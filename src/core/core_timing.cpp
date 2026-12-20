@@ -3,6 +3,7 @@
 // Refer to the license.txt file included.
 
 #include <algorithm>
+#include <cmath>
 #include <random>
 #include <tuple>
 #include "common/assert.h"
@@ -252,6 +253,23 @@ void Timing::Timer::Idle() {
 
 s64 Timing::Timer::GetDowncount() const {
     return downcount;
+}
+
+u64 Timing::Timer::GetInstructionTicksLeft() const {
+    if (downcount <= 0) {
+        return 0;
+    }
+    if (cpu_clock_scale == 1.0) {
+        return static_cast<u64>(downcount);
+    }
+    // AddTicks subtracts static_cast<u64>(ticks * cpu_clock_scale). Pick the fewest instruction
+    // ticks that consume what is left of the slice, then verify the rounding the same way.
+    const double left = static_cast<double>(downcount);
+    u64 ticks = static_cast<u64>(std::ceil(left / cpu_clock_scale));
+    while (static_cast<double>(ticks) * cpu_clock_scale < left) {
+        ticks++;
+    }
+    return ticks;
 }
 
 } // namespace Core
