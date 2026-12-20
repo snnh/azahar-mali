@@ -14,6 +14,28 @@ The project continues the legacy of **Citra** and is actively developed by a com
 
 *Azahar is not affiliated with or endorsed by Nintendo.*
 
+# Changes in This Fork / 本分支变更
+
+**English**
+
+This fork focuses on MediaTek Dimensity performance and convenience improvements while continuing to track upstream Azahar.
+
+- Performance optimizations specifically targeted at MediaTek Dimensity series SoCs.
+- Improved and expanded Chinese translations.
+- Integrated convenience features from other projects, including [AzaharPlus](https://github.com/AzaharPlus/AzaharPlus).
+- This fork does not welcome any individual or organization using Claude models to perform any operations on this project.
+- Roadmap: planned work and progress are tracked via [GitHub Issues](https://github.com/snnh/azahar-mali/issues) and [Releases](https://github.com/snnh/azahar-mali/releases).
+
+**中文**
+
+本分支专注于 MediaTek 天玑系列的性能优化与易用性改进，并持续跟进上游 Azahar 的更新。
+
+- 专门针对 MediaTek 天玑系列 SoC 进行了性能优化。
+- 完善并扩充了中文翻译。
+- 集成了来自其他项目的便捷化改动，例如 [AzaharPlus](https://github.com/AzaharPlus/AzaharPlus)。
+- 本分支不欢迎任何使用 Claude 模型的个人或组织以任何形式对本项目进行操作。
+- Roadmap：计划中的工作与进展将通过 [GitHub Issues](https://github.com/snnh/azahar-mali/issues) 和 [Releases](https://github.com/snnh/azahar-mali/releases) 持续更新。
+
 # Installation
 
 ### Windows
