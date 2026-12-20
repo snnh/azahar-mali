@@ -1118,4 +1118,9 @@
     <string name="update_check_channel_stable">穩定版 (Stable)</string>
     <string name="update_check_channel_prerelease">預覽測試版 (Prerelease)</string>
 
+
+    <!-- Mali / Dimensity CPU and graphics profiles -->
+    <string name="shaders_fast_precision">快速精度</string>
+    <string name="shaders_fast_precision_description">在著色器中使用降低的精度，以換取更好的吞吐量和能效。在高解析度縮放時有助於提升效能。</string>
+    <string name="sound_output_mode_surround_description">注意：環繞聲輸出比立體聲或單聲道消耗更多處理能力。</string>
 </resources>
