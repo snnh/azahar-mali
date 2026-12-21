@@ -287,6 +287,9 @@ private:
 
     // Sections (tik, tmd, contents) are being imported individually
     bool from_cdn;
+    // Store decrypted contents as plain files instead of a console-unique crypto file.
+    // Used for NUS system file downloads, which must work before console unique data is linked.
+    bool plain_content = false;
 
     bool decryption_authorized;
     bool do_signature_checks = false;

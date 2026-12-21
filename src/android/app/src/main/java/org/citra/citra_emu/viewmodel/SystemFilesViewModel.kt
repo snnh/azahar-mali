@@ -65,7 +65,8 @@ class SystemFilesViewModel : ViewModel() {
         _isDownloading.value = true
         Log.debug("System menu download started.")
 
-        val minExecutors = min(Runtime.getRuntime().availableProcessors(), titles.size)
+        // Limit parallel downloads to keep memory usage bounded on Android.
+        val minExecutors = min(2, titles.size)
         val segment = (titles.size / minExecutors)
         val atomicProgress = AtomicInteger(0)
         for (i in 0 until minExecutors) {

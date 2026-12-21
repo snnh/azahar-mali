@@ -727,8 +727,8 @@ ResultVal<std::size_t> CIAFile::WriteContentData(u64 offset, std::size_t length,
                     install_results.push_back(current_content_install_result);
                 }
                 current_content_index = static_cast<u16>(i);
-                current_content_file =
-                    std::make_unique<NCCHCryptoFile>(content_file_paths[i], decryption_authorized);
+                current_content_file = std::make_unique<NCCHCryptoFile>(
+                    content_file_paths[i], decryption_authorized && !plain_content);
                 current_content_file->decryption_authorized = decryption_authorized;
 
                 current_content_install_result.type = InstallResult::Type::APP;
@@ -1018,8 +1018,8 @@ ResultVal<std::size_t> CIAFile::WriteContentDataIndexed(u16 content_index, u64 o
         }
 
         current_content_index = content_index;
-        current_content_file = std::make_unique<NCCHCryptoFile>(content_file_paths[content_index],
-                                                                decryption_authorized);
+        current_content_file = std::make_unique<NCCHCryptoFile>(
+            content_file_paths[content_index], decryption_authorized && !plain_content);
         current_content_file->decryption_authorized = decryption_authorized;
 
         current_content_install_result.type = InstallResult::Type::APP;
@@ -1780,6 +1780,9 @@ InstallStatus InstallFromNus(u64 title_id, int version) {
     // their contents without enabling detached signature checks.
     install_file.decryption_authorized = true;
     install_file.do_signature_checks = false;
+    // System files must be installable without console unique data (OTP/CTCert), otherwise
+    // NCCHCryptoFile cannot create its console-unique output file and the download fails.
+    install_file.plain_content = true;
 
     std::string path = fmt::format("/ccs/download/{:016X}/tmd", title_id);
     if (version != -1) {

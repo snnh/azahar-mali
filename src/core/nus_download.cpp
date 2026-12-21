@@ -26,6 +26,8 @@ std::optional<std::vector<u8>> Download(const std::string& path) {
     };
 
     client->set_follow_location(true);
+    client->set_connection_timeout(15);
+    client->set_read_timeout(60);
     const auto result = client->send(request);
     if (!result) {
         LOG_ERROR(WebService, "GET to {}{} returned null", HOST, path);
