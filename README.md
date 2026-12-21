@@ -20,11 +20,13 @@ The project continues the legacy of **Citra** and is actively developed by a com
 
 This fork focuses on MediaTek Dimensity performance and convenience improvements while continuing to track upstream Azahar.
 
-- Performance optimizations specifically targeted at MediaTek Dimensity series SoCs.
+- Performance optimizations specifically targeted at MediaTek Dimensity series SoCs, including Dynarmic fastmem enabled by default on Android arm64 builds.
+- Vulkan/Mali TBDR optimizations: synchronized pipeline caches with background save, full-width render areas with dynamic scissor, on-demand storage usage to restore AFBC/UBWC, optimized MSAA resolve and FSR fast paths, and direct 1:1 present copies.
+- Graphics settings improvements: immediate refresh after changes, dependent FSR options disabled when unavailable or on OpenGL, and SwinIR no longer restricted by the FSR screen scope.
 - Optional Vulkan FSR 1 (EASU) output upscaling for the final presented image (off by default), alongside the existing per-texture Texture Filter options.
-- Experimental SwinIR-S x2 Transformer AI enhancement selectable as a Texture Filter (SwinIR 2x / 4x / 6x) (model bundled in the APK, Vulkan-only GPU inference via NCNN with FP16 storage; samples the high-resolution framebuffer to 240x400, runs asynchronously and produces a 480x800 enhanced image; FSR 1 can then upscale the full screen; disabled when Vulkan is unavailable).
+- Experimental SwinIR-S x2 Transformer AI enhancement selectable as a Texture Filter (SwinIR 2x / 4x / 6x) (model bundled in the APK, Vulkan-only GPU inference via NCNN with FP16 storage; samples the high-resolution framebuffer to 240x400 with GPU downsample, runs asynchronously with multi-slot readback/upload staging, produces a 480x800 enhanced image and uses GPU scaling for 4x/6x output; FSR 1 can then upscale the full screen; disabled when Vulkan is unavailable).
 - Improved and expanded Chinese translations.
-- Integrated convenience features from other projects, including [AzaharPlus](https://github.com/AzaharPlus/AzaharPlus).
+- Integrated convenience features.
 - This fork does not welcome any individual or organization using Claude models to perform any operations on this project.
 - Roadmap: planned work and progress are tracked via [GitHub Issues](https://github.com/snnh/azahar-mali/issues) and [Releases](https://github.com/snnh/azahar-mali/releases).
 
@@ -32,11 +34,13 @@ This fork focuses on MediaTek Dimensity performance and convenience improvements
 
 本分支专注于 MediaTek 天玑系列的性能优化与易用性改进，并持续跟进上游 Azahar 的更新。
 
-- 专门针对 MediaTek 天玑系列 SoC 进行了性能优化。
+- 专门针对 MediaTek 天玑系列 SoC 进行了性能优化，Android arm64 构建默认启用 Dynarmic fastmem。
+- Vulkan/Mali TBDR 优化：管线缓存同步与后台保存、全幅 renderArea + dynamic scissor、按需启用 Storage 恢复 AFBC/UBWC、优化 MSAA resolve 与 FSR 快速路径、1:1 呈现直接使用 copy。
+- 图形设置改进：修改后立即刷新显示，FSR 依赖项不可用或 OpenGL 下禁用，SwinIR 不再受 FSR 屏幕范围限制。
 - 可选的 Vulkan FSR 1（EASU）最终输出超分辨率（默认关闭），与现有逐纹理 Texture Filter 共存。
-- 实验性 SwinIR-S x2 Transformer AI 增强，作为“纹理滤镜”中的可选项（SwinIR 2x / 4x / 6x）（模型内置 APK，通过 NCNN Vulkan GPU 以 FP16 存储异步推理；将高分辨率画面采样为 240x400，输出 480x800 增强画面，之后可由 FSR 1 做整屏上采样；Vulkan 不可用时不会开启）。
+- 实验性 SwinIR-S x2 Transformer AI 增强，作为“纹理滤镜”中的可选项（SwinIR 2x / 4x / 6x）（模型内置 APK，通过 NCNN Vulkan GPU 以 FP16 存储异步推理；高分辨率画面经 GPU 降采样为 240x400，异步多槽 staging 读回/上传，输出 480x800 增强画面，4x/6x 输出使用 GPU 放大；之后可由 FSR 1 做整屏上采样；Vulkan 不可用时不会开启）。
 - 完善并扩充了中文翻译。
-- 集成了来自其他项目的便捷化改动，例如 [AzaharPlus](https://github.com/AzaharPlus/AzaharPlus)。
+- 集成了便捷化功能。
 - 本分支不欢迎任何使用 Claude 模型的个人或组织以任何形式对本项目进行操作。
 - Roadmap：计划中的工作与进展将通过 [GitHub Issues](https://github.com/snnh/azahar-mali/issues) 和 [Releases](https://github.com/snnh/azahar-mali/releases) 持续更新。
 
