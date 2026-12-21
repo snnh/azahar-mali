@@ -469,12 +469,14 @@ class SettingsAdapter(val fragmentView: SettingsFragmentView, val context: Conte
             is SingleChoiceSetting -> {
                 val scSetting = clickedItem as? SingleChoiceSetting
                 scSetting?.let {
+                    val position = clickedPosition
                     val value = getValueForSingleChoiceSelection(it, which)
                     if (it.selectedValue != value) {
                         fragmentView?.onSettingChanged()
                     }
                     it.setSelectedValue(value)
                     fragmentView.loadSettingsList()
+                    if (position >= 0) notifyItemChanged(position)
                     closeDialog()
                 }
             }
@@ -482,12 +484,14 @@ class SettingsAdapter(val fragmentView: SettingsFragmentView, val context: Conte
             is StringSingleChoiceSetting -> {
                 val scSetting = clickedItem as? StringSingleChoiceSetting
                 scSetting?.let {
+                    val position = clickedPosition
                     val value = it.getValueAt(which) ?: ""
                     if (it.selectedValue != value) {
                         fragmentView?.onSettingChanged()
                     }
                     it.setSelectedValue(value)
                     fragmentView.loadSettingsList()
+                    if (position >= 0) notifyItemChanged(position)
                     closeDialog()
                 }
             }
@@ -495,6 +499,7 @@ class SettingsAdapter(val fragmentView: SettingsFragmentView, val context: Conte
             is SliderSetting -> {
                 val sliderSetting = clickedItem as? SliderSetting
                 sliderSetting?.let {
+                    val position = clickedPosition
                     val sliderval = it.roundedFloat(sliderProgress)
                     if (sliderval != it.selectedFloat) {
                         fragmentView.onSettingChanged()
@@ -508,6 +513,7 @@ class SettingsAdapter(val fragmentView: SettingsFragmentView, val context: Conte
                         else -> it.setSelectedValue(sliderProgress)
                     }
                     fragmentView.loadSettingsList()
+                    if (position >= 0) notifyItemChanged(position)
                     closeDialog()
                 }
             }

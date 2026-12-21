@@ -354,6 +354,10 @@ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
     }
 
     if (src_format == PixelFormat::D24S8 && dst_format == PixelFormat::RGBA8) {
+        // The conversion writes the destination as a storage image.
+        if (!dest.MakeStorageCapable(false)) {
+            return false;
+        }
         return blit_helper.ConvertDS24S8ToRGBA8(source, dest, copy);
     }
     if (blit_helper.ReinterpretColor16(source, dest, copy)) {
@@ -635,13 +639,19 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
 
     renderpass_cache.EndRendering();
 
-    // Must resolve images first
-    // Todo(wunk): Add a "dirty" flag for msaa resolves to avoid redundant image resolves
-    if (source.sample_count > 1) {
+    // Only resolve color MSAA surfaces that have unresolved writes in Type::MultiSampled.
+    // Renderpass MSAA resolves via pResolveAttachments at endRenderPass, and vkCmdResolveImage
+    // is invalid on depth/stencil images. Skip resolving dest when the blit overwrites it fully.
+    if (source.NeedsMsaaResolve() && source.Aspect() == vk::ImageAspectFlagBits::eColor) {
         blit_helper.ResolveTexture(source);
     }
-    if (dest.sample_count > 1) {
-        blit_helper.ResolveTexture(dest);
+    const bool dest_overwritten = blit.dst_level == 0 && blit.dst_rect == dest.GetScaledRect();
+    if (dest.NeedsMsaaResolve() && dest.Aspect() == vk::ImageAspectFlagBits::eColor) {
+        if (dest_overwritten) {
+            dest.ClearMsaaDirty();
+        } else {
+            blit_helper.ResolveTexture(dest);
+        }
     }
 
     const RecordParams params = {
@@ -787,30 +797,40 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
         return;
     }
 
-    bool is_mutable = traits.native == vk::Format::eR8G8B8A8Unorm;
-
     if (True(flags & VideoCore::SurfaceFlagBits::ShadowSource) &&
         traits.native != vk::Format::eR8G8B8A8Unorm) {
         // If the surface is a shadow source, it needs conversion
         // to be forced as it always has to be RGBA8
         traits = instance.GetTraits(VideoCore::PixelFormat::RGBA8);
         traits.needs_conversion = true;
-        is_mutable = true;
     }
 
     const vk::Format format = traits.native;
+    const bool is_rgba8 = format == vk::Format::eR8G8B8A8Unorm;
+
+    // Shadow sources need storage + R32 view; conversion destinations remember storage usage.
+    // Normal RGBA8 textures must NOT request storage/mutable format: it disables AFBC/UBWC on
+    // mobile GPUs.
+    const bool needs_r32_view =
+        is_rgba8 && traits.storage_support &&
+        (True(flags & VideoCore::SurfaceFlagBits::ShadowSource) ||
+         runtime.HadStorageUse(addr, width, height, true));
+    const bool needs_storage_write =
+        is_rgba8 && traits.storage_support && runtime.HadStorageUse(addr, width, height, false);
+    const bool uses_storage = needs_r32_view || needs_storage_write;
+    const bool is_mutable = needs_r32_view;
 
     ASSERT_MSG(format != vk::Format::eUndefined && levels >= 1,
                "Image allocation parameters are invalid");
 
     boost::container::static_vector<vk::Image, 3> raw_images;
 
-    vk::ImageCreateFlags flags{};
+    vk::ImageCreateFlags image_flags{};
     if (texture_type == VideoCore::TextureType::CubeMap) {
-        flags |= vk::ImageCreateFlagBits::eCubeCompatible;
+        image_flags |= vk::ImageCreateFlagBits::eCubeCompatible;
     }
     if (is_mutable) {
-        flags |= vk::ImageCreateFlagBits::eMutableFormat;
+        image_flags |= vk::ImageCreateFlagBits::eMutableFormat;
     }
 
     // Ensure color formats have the color attachment bit set for framebuffers
@@ -820,22 +840,27 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
     if (is_color) {
         usage |= vk::ImageUsageFlagBits::eColorAttachment;
     }
-    if (traits.native == vk::Format::eR8G8B8A8Unorm && traits.storage_support) {
-        // Add Storage-usage support when available in case it is found out later that this is a
-        // shadow-source texture that will get used in the utility descriptor-set
+    if (uses_storage) {
         usage |= vk::ImageUsageFlagBits::eStorage;
     }
 
     const bool need_format_list = is_mutable && instance.IsImageFormatListSupported();
+    image_usage = usage;
+    image_create_flags = image_flags;
+    image_format_list = need_format_list;
+    has_image_params = true;
+    has_storage_usage = uses_storage;
+    has_r32_view = needs_r32_view;
+
     handles[Type::Base].Create(width, height, levels, texture_type, format,
-                               vk::SampleCountFlagBits::e1, usage, flags, traits.aspect,
+                               vk::SampleCountFlagBits::e1, usage, image_flags, traits.aspect,
                                need_format_list, DebugName(false));
     raw_images.emplace_back(handles[Type::Base].image);
 
     // Upscaled image
     if (res_scale != 1) {
         handles[Type::Scaled].Create(GetScaledWidth(), GetScaledHeight(), levels, texture_type,
-                                     format, vk::SampleCountFlagBits::e1, usage, flags,
+                                     format, vk::SampleCountFlagBits::e1, usage, image_flags,
                                      traits.aspect, need_format_list, DebugName(true));
         raw_images.emplace_back(handles[Type::Scaled].image);
     }
@@ -844,7 +869,7 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
     if (sample_count > 1) {
         handles[Type::MultiSampled].Create(
             GetScaledWidth(), GetScaledHeight(), levels, texture_type, format,
-            vk::SampleCountFlagBits(sample_count), traits.usage, flags, traits.aspect,
+            vk::SampleCountFlagBits(sample_count), usage, image_flags, traits.aspect,
             need_format_list, DebugName(true, false, sample_count));
         raw_images.emplace_back(handles[Type::MultiSampled].image);
     }
@@ -1017,25 +1042,33 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
     const u32 width = material->width;
     const u32 height = material->height;
     const auto color = material->textures[0];
+    auto* normal = material->textures[u32(MapType::Normal)];
     const Common::Rectangle rect{0U, height, width, 0U};
 
-    const auto upload = [&](Type type, VideoCore::CustomTexture* texture) {
-        const u32 custom_size = static_cast<u32>(texture->data.size());
+    const u32 base_size = static_cast<u32>(color->data.size());
+    const u32 normal_size = normal ? static_cast<u32>(normal->data.size()) : 0;
+    const u32 normal_offset = Common::AlignUp(base_size, 16);
+    const u32 total_size = normal_offset + normal_size;
+
+    const auto [mapped, buffer_offset, invalidate] = runtime.upload_buffer.Map(total_size, 0);
+    std::memcpy(mapped, color->data.data(), base_size);
+    if (normal && normal_size > 0) {
+        std::memcpy(mapped + normal_offset, normal->data.data(), normal_size);
+    }
+    runtime.upload_buffer.Commit(total_size);
+
+    const auto record_upload = [&](Type type, u32 offset_in_batch) {
         const RecordParams params = {
             .aspect = vk::ImageAspectFlagBits::eColor,
             .pipeline_flags = PipelineStageFlags(),
             .src_access = AccessFlags(),
             .src_image = Image(type),
         };
-
-        const auto [data, offset, invalidate] = runtime.upload_buffer.Map(custom_size, 0);
-        std::memcpy(data, texture->data.data(), custom_size);
-        runtime.upload_buffer.Commit(custom_size);
-
+        const u32 copy_offset = buffer_offset + offset_in_batch;
         scheduler.Record([buffer = runtime.upload_buffer.Handle(), level, params, rect,
-                          offset = offset](vk::CommandBuffer cmdbuf) {
+                          copy_offset](vk::CommandBuffer cmdbuf) {
             const vk::BufferImageCopy buffer_image_copy = {
-                .bufferOffset = offset,
+                .bufferOffset = copy_offset,
                 .bufferRowLength = 0,
                 .bufferImageHeight = rect.GetHeight(),
                 .imageSubresource{
@@ -1080,9 +1113,9 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
         });
     };
 
-    upload(Type::Base, color);
-    if (auto* texture = material->textures[u32(MapType::Normal)]) {
-        upload(Type::Custom, texture);
+    record_upload(Type::Base, 0);
+    if (normal) {
+        record_upload(Type::Custom, normal_offset);
     }
 }
 
@@ -1196,17 +1229,20 @@ void Surface::ScaleUp(u32 new_scale, u8 new_sample_count) {
     if (texture_type == VideoCore::TextureType::CubeMap) {
         flags |= vk::ImageCreateFlagBits::eCubeCompatible;
     }
-    if (is_mutable) {
+    if (has_image_params) {
+        flags = image_create_flags;
+    } else if (is_mutable) {
         flags |= vk::ImageCreateFlagBits::eMutableFormat;
     }
+    const vk::ImageUsageFlags usage = has_image_params ? image_usage : traits.usage;
 
     const bool res_scale_modified = res_scale != new_scale;
     if (res_scale_modified && new_scale > 1) {
         res_scale = new_scale;
 
         handles[Type::Scaled].Create(GetScaledWidth(), GetScaledHeight(), levels, texture_type,
-                                     traits.native, vk::SampleCountFlagBits::e1, traits.usage,
-                                     flags, traits.aspect, false, DebugName(true));
+                                     traits.native, vk::SampleCountFlagBits::e1, usage,
+                                     flags, traits.aspect, image_format_list, DebugName(true));
         current = Type::Scaled;
 
         handles[Type::Copy].Destroy();
@@ -1234,10 +1270,11 @@ void Surface::ScaleUp(u32 new_scale, u8 new_sample_count) {
 
     if ((res_scale_modified || sample_count != new_sample_count) && new_sample_count > 1) {
         sample_count = new_sample_count;
+        msaa_resolve_dirty = false;
         handles[Type::MultiSampled].Create(
             GetScaledWidth(), GetScaledHeight(), levels, texture_type, traits.native,
-            vk::SampleCountFlagBits(sample_count), traits.usage, flags, traits.aspect, false,
-            DebugName(res_scale != 1, false, sample_count));
+            vk::SampleCountFlagBits(sample_count), usage, flags, traits.aspect,
+            image_format_list, DebugName(res_scale != 1, false, sample_count));
 
         // The multi-sampled image is just a transient image that is almost always immediately
         // resolved into the current image, and should not be representative of the entire surface!
@@ -1293,6 +1330,217 @@ vk::PipelineStageFlags Surface::PipelineStageFlags() const noexcept {
                        : vk::PipelineStageFlagBits::eNone);
 }
 
+void TextureRuntime::NoteStorageUse(PAddr addr, u32 width, u32 height, bool r32_view) {
+    static constexpr std::size_t MaxStorageUses = 64;
+    const StorageUse use{addr, width, height};
+    if (r32_view) {
+        if (std::find(storage_r32_uses.begin(), storage_r32_uses.end(), use) ==
+            storage_r32_uses.end()) {
+            if (storage_r32_uses.size() >= MaxStorageUses) {
+                storage_r32_uses.erase(storage_r32_uses.begin());
+            }
+            storage_r32_uses.push_back(use);
+        }
+    }
+    if (std::find(storage_uses.begin(), storage_uses.end(), use) == storage_uses.end()) {
+        if (storage_uses.size() >= MaxStorageUses) {
+            storage_uses.erase(storage_uses.begin());
+        }
+        storage_uses.push_back(use);
+    }
+}
+
+bool TextureRuntime::HadStorageUse(PAddr addr, u32 width, u32 height, bool r32_view) const {
+    const StorageUse use{addr, width, height};
+    if (r32_view) {
+        return std::find(storage_r32_uses.begin(), storage_r32_uses.end(), use) !=
+               storage_r32_uses.end();
+    }
+    return std::find(storage_uses.begin(), storage_uses.end(), use) != storage_uses.end();
+}
+
+bool Surface::MakeStorageCapable(bool r32_view) {
+    if (!has_image_params || !traits.storage_support ||
+        traits.native != vk::Format::eR8G8B8A8Unorm) {
+        return false;
+    }
+    if (has_storage_usage && (!r32_view || has_r32_view)) {
+        return true;
+    }
+
+    runtime.renderpass_cache.EndRendering();
+    // Retire/finish work that may reference the old images before replacing them.
+    scheduler.Finish();
+
+    const vk::ImageUsageFlags new_usage = image_usage | vk::ImageUsageFlagBits::eStorage;
+    const vk::ImageCreateFlags new_flags =
+        image_create_flags | (r32_view ? vk::ImageCreateFlagBits::eMutableFormat
+                                       : vk::ImageCreateFlags{});
+    const bool new_format_list =
+        image_format_list || (r32_view && instance.IsImageFormatListSupported());
+
+    struct PendingImage {
+        explicit PendingImage(const Instance& inst) : fresh(inst) {}
+        PendingImage(PendingImage&&) noexcept = default;
+        PendingImage& operator=(PendingImage&&) noexcept = default;
+        Type type{};
+        Handle fresh;
+        vk::Image old_image{};
+        bool copy_contents{};
+        u32 width{};
+        u32 height{};
+        u32 levels{};
+        u32 layers{};
+    };
+    std::vector<PendingImage> pending;
+    std::vector<Handle> old_handles;
+
+    for (const Type type : {Type::Base, Type::Scaled, Type::MultiSampled}) {
+        Handle& old = handles[type];
+        if (!old) {
+            continue;
+        }
+        old_handles.push_back(Handle{instance});
+        // Move the old handle into the retirement list so fresh can be created safely.
+        old_handles.back() = std::move(old);
+        Handle& moved_old = old_handles.back();
+
+        pending.emplace_back(instance);
+        PendingImage& item = pending.back();
+        item.type = type;
+        item.old_image = moved_old.image;
+        item.width = moved_old.width;
+        item.height = moved_old.height;
+        item.levels = moved_old.levels;
+        item.layers = moved_old.layers;
+        item.copy_contents = type != Type::MultiSampled;
+        const auto samples = type == Type::MultiSampled
+                                 ? vk::SampleCountFlagBits(sample_count)
+                                 : vk::SampleCountFlagBits::e1;
+        item.fresh.Create(moved_old.width, moved_old.height, moved_old.levels, texture_type,
+                          traits.native, samples, new_usage, new_flags, traits.aspect,
+                          new_format_list, DebugName(type == Type::Scaled));
+    }
+
+    if (pending.empty()) {
+        // An invalid/no-image surface should not reach here.
+        return false;
+    }
+
+    for (auto& item : pending) {
+        const vk::Image old_image = item.old_image;
+        const vk::Image fresh_image = item.fresh.image;
+        const bool copy_contents = item.copy_contents;
+        const u32 item_width = item.width;
+        const u32 item_height = item.height;
+        const u32 item_levels = item.levels;
+        const u32 item_layers = item.layers;
+        scheduler.Record([aspect = traits.aspect, old_image, fresh_image, copy_contents,
+                          item_width, item_height, item_levels,
+                          item_layers](vk::CommandBuffer cmdbuf) {
+            const vk::ImageSubresourceRange range = {
+                .aspectMask = aspect,
+                .baseMipLevel = 0,
+                .levelCount = item_levels,
+                .baseArrayLayer = 0,
+                .layerCount = item_layers,
+            };
+            const vk::ImageMemoryBarrier pre_old = {
+                .srcAccessMask = vk::AccessFlagBits::eShaderRead |
+                                 vk::AccessFlagBits::eShaderWrite |
+                                 vk::AccessFlagBits::eTransferRead |
+                                 vk::AccessFlagBits::eTransferWrite |
+                                 vk::AccessFlagBits::eColorAttachmentRead |
+                                 vk::AccessFlagBits::eColorAttachmentWrite |
+                                 vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = old_image,
+                .subresourceRange = range,
+            };
+            const vk::ImageMemoryBarrier pre_new = {
+                .srcAccessMask = vk::AccessFlagBits::eNone,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = fresh_image,
+                .subresourceRange = range,
+            };
+            const vk::ImageMemoryBarrier post_new = {
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = vk::AccessFlagBits::eShaderRead |
+                                 vk::AccessFlagBits::eShaderWrite |
+                                 vk::AccessFlagBits::eTransferRead |
+                                 vk::AccessFlagBits::eTransferWrite |
+                                 vk::AccessFlagBits::eColorAttachmentRead |
+                                 vk::AccessFlagBits::eColorAttachmentWrite,
+                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = fresh_image,
+                .subresourceRange = range,
+            };
+            std::array<vk::ImageMemoryBarrier, 2> pre_barriers = {pre_old, pre_new};
+            if (!copy_contents) {
+                pre_barriers = {pre_new};
+            }
+            cmdbuf.pipelineBarrier(
+                vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer,
+                vk::DependencyFlagBits::eByRegion, {}, {}, pre_barriers);
+            if (copy_contents) {
+                std::vector<vk::ImageCopy> copies;
+                copies.reserve(item_levels);
+                for (u32 level = 0; level < item_levels; level++) {
+                    const vk::ImageSubresourceLayers subresource = {
+                        .aspectMask = aspect,
+                        .mipLevel = level,
+                        .baseArrayLayer = 0,
+                        .layerCount = item_layers,
+                    };
+                    copies.push_back(vk::ImageCopy{
+                        .srcSubresource = subresource,
+                        .srcOffset = {0, 0, 0},
+                        .dstSubresource = subresource,
+                        .dstOffset = {0, 0, 0},
+                        .extent = {std::max(item_width >> level, 1u),
+                                   std::max(item_height >> level, 1u), 1},
+                    });
+                }
+                cmdbuf.copyImage(old_image, vk::ImageLayout::eTransferSrcOptimal, fresh_image,
+                                 vk::ImageLayout::eTransferDstOptimal, copies);
+            }
+            cmdbuf.pipelineBarrier(
+                vk::PipelineStageFlagBits::eTransfer,
+                vk::PipelineStageFlagBits::eAllCommands, vk::DependencyFlagBits::eByRegion, {},
+                {}, post_new);
+        });
+    }
+    scheduler.Finish();
+
+    handles[Type::Copy].Destroy();
+    for (auto& item : pending) {
+        handles[item.type] = std::move(item.fresh);
+    }
+    old_handles.clear();
+
+    image_usage = new_usage;
+    image_create_flags = new_flags;
+    image_format_list = new_format_list;
+    has_storage_usage = true;
+    has_r32_view = has_r32_view || r32_view;
+    image_generation++;
+    runtime.NoteStorageUse(addr, width, height, r32_view);
+    LOG_INFO(Render_Vulkan, "Surface {}x{} @{:08X} upgraded to storage usage (r32={})", width,
+             height, addr, r32_view);
+    return true;
+}
+
 vk::ImageView Surface::CopyImageView() noexcept {
     auto& copy_handle = handles[Type::Copy];
     vk::ImageLayout copy_layout = vk::ImageLayout::eGeneral;
@@ -1302,7 +1550,10 @@ vk::ImageView Surface::CopyImageView() noexcept {
             flags |= vk::ImageCreateFlagBits::eCubeCompatible;
         }
         copy_handle.Create(GetScaledWidth(), GetScaledHeight(), levels, texture_type, traits.native,
-                           vk::SampleCountFlagBits::e1, traits.usage, flags, traits.aspect, false);
+                           vk::SampleCountFlagBits::e1,
+                           has_image_params ? image_usage : traits.usage,
+                           has_image_params ? image_create_flags : flags, traits.aspect,
+                           has_image_params ? image_format_list : false);
         copy_layout = vk::ImageLayout::eUndefined;
     }
 
@@ -1398,19 +1649,22 @@ vk::ImageView Surface::CopyImageView() noexcept {
 }
 
 vk::ImageView Surface::ImageView(ViewType view_type, Type type) noexcept {
+    if (view_type == ViewType::Storage) {
+        ASSERT_MSG(traits.storage_support,
+                   "Creating a storage-view for format({}) which doesn't have storage-support!",
+                   vk::to_string(traits.native));
+        if (MakeStorageCapable(true) == false) {
+            return {};
+        }
+        is_storage = true;
+    }
+
     auto& handle = handles[type == Type::Current ? current : type];
     if (auto image_view = handle.image_views[view_type]) {
         return image_view;
     }
 
     auto aspect = traits.aspect;
-
-    if (view_type == ViewType::Storage) {
-        ASSERT_MSG(traits.storage_support,
-                   "Creating a storage-view for format({}) which doesn't have storage-support!",
-                   vk::to_string(traits.native));
-        is_storage = true;
-    }
     if (view_type == ViewType::Depth || view_type == ViewType::Stencil) {
         ASSERT(this->type == SurfaceType::DepthStencil);
         aspect = view_type == ViewType::Depth ? vk::ImageAspectFlagBits::eDepth
@@ -1604,8 +1858,8 @@ Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferPa
         height = extent.height;
         render_pass = renderpass_cache.GetRenderpass(PixelFormat::Invalid, PixelFormat::Invalid,
                                                      false, sample_count);
-        images[0] = color->Image();
         image_views[0] = color->StorageView();
+        images[0] = color->Image();
         aspects[0] = vk::ImageAspectFlagBits::eColor;
     } else {
         if (color) {

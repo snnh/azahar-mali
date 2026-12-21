@@ -5,6 +5,7 @@
 #pragma once
 
 #include <bitset>
+#include <mutex>
 #include <unordered_set>
 
 #include "video_core/rasterizer_interface.h"
@@ -69,6 +70,9 @@ public:
 
     /// Returns true when the emulator crashed the last time it loaded the caches of the title
     bool LoadCacheCrashed(u64 title_id) const;
+
+    /// Queues a save of the driver pipeline cache on the pipeline worker thread.
+    void RequestSaveDriverPipelineCache();
 
     /// Binds a pipeline using the provided information
     bool BindPipeline(PipelineInfo& info, bool wait_built = false);
@@ -166,6 +170,7 @@ private:
 
     Pica::Shader::Profile profile{};
     bool accurate_color_truncation{};
+    std::mutex driver_pipeline_cache_mutex;
     vk::UniquePipelineCache driver_pipeline_cache;
     vk::UniquePipelineLayout pipeline_layout;
     std::size_t num_worker_threads;
@@ -176,6 +181,9 @@ private:
     std::array<DescriptorHeap, NumDescriptorHeaps> descriptor_heaps;
     std::array<vk::DescriptorSet, NumRasterizerSets> bound_descriptor_sets{};
     std::array<u32, NumDynamicOffsets> offsets{};
+    std::array<vk::DescriptorSet, NumRasterizerSets> last_bound_descriptor_sets{};
+    std::array<u32, NumDynamicOffsets> last_bound_offsets{};
+    bool descriptor_sets_bound = false;
 
     std::array<u64, MAX_SHADER_STAGES> shader_hashes;
     std::array<Shader*, MAX_SHADER_STAGES> current_shaders;

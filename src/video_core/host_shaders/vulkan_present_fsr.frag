@@ -189,16 +189,20 @@ vec4 FsrEasuScreen(int screen_id, vec2 uv, vec4 i_resolution) {
 }
 
 void main() {
-    vec4 bilinear = LoadScreen(screen_id_l, frag_tex_coord);
     bool is_bottom = (screen_id_l == 2);
     bool apply_upscale = upscaling_screen == 0 ||
                          (upscaling_screen == 1 && !is_bottom) ||
                          (upscaling_screen == 2 && is_bottom);
-    if (!apply_upscale) {
-        color = bilinear;
+    float strength = clamp(upscaling_strength, 0.0, 1.0);
+    if (!apply_upscale || strength <= 0.0001) {
+        color = LoadScreen(screen_id_l, frag_tex_coord);
         return;
     }
     vec4 upscaled = FsrEasuScreen(screen_id_l, frag_tex_coord, i_resolution);
-    float strength = clamp(upscaling_strength, 0.0, 1.0);
+    if (strength >= 0.9999) {
+        color = upscaled;
+        return;
+    }
+    vec4 bilinear = LoadScreen(screen_id_l, frag_tex_coord);
     color = vec4(mix(bilinear.rgb, upscaled.rgb, strength), upscaled.a);
 }

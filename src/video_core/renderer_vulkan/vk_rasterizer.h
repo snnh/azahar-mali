@@ -45,6 +45,7 @@ public:
     ~RasterizerVulkan() override;
 
     void TickFrame();
+    void SavePipelineCache();
     void LoadDefaultDiskResources(const std::atomic_bool& stop_loading,
                                   const VideoCore::DiskResourceLoadCallback& callback) override;
 

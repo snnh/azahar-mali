@@ -141,6 +141,11 @@ public:
     /// Returns a copy of the upscaled texture handle, used for feedback loops.
     GLuint CopyHandle() noexcept;
 
+    /// OpenGL textures always support the storage/shadow paths; no image recreation is needed.
+    bool MakeStorageCapable(bool) {
+        return true;
+    }
+
     /// Uploads pixel data in staging to a rectangle region of the surface texture
     void Upload(const VideoCore::BufferTextureCopy& upload, const VideoCore::StagingData& staging);
 

@@ -311,8 +311,8 @@
     <string name="upscaling_fsr1_easu" translatable="false">FSR 1 (EASU)</string>
     <string name="upscaling_strength_name">Upscaling Strength</string>
     <string name="upscaling_strength_description">Blends between standard bilinear filtering (0%) and full FSR 1 EASU upscaling (100%).</string>
-    <string name="upscaling_screen_name">Upscaling Screen</string>
-    <string name="upscaling_screen_description">Choose which screen is upscaled. The other screen keeps normal linear presentation.</string>
+    <string name="upscaling_screen_name">FSR 1 Upscaling Screen</string>
+    <string name="upscaling_screen_description">Choose which screen is upscaled by FSR 1. The other screen keeps normal linear presentation. When FSR 1 is off this setting has no effect.</string>
     <string name="upscaling_screen_both">Both Screens</string>
     <string name="upscaling_screen_top">Top Screen Only</string>
     <string name="upscaling_screen_bottom">Bottom Screen Only</string>

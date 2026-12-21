@@ -857,6 +857,8 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
     auto color_vp_interval = color_params.GetSubRectInterval(viewport_clamped);
     auto depth_vp_interval = depth_params.GetSubRectInterval(viewport_clamped);
 
+    const bool shadow_rendering = regs.framebuffer.IsShadowRendering();
+
     Common::Rectangle<u32> color_rect{};
     SurfaceId color_id{};
     u32 color_level{};
@@ -914,12 +916,20 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
                         boost::icl::length(depth_vp_interval));
     }
 
+    if (color_id && shadow_rendering) {
+        // A shadow render target is written through an R32Uint storage view; ensure its images
+        // have storage usage (recreating them once if needed, preserving the existing format).
+        slot_surfaces[color_id].MakeStorageCapable(true);
+    }
+
     const FramebufferParams fb_params = {
         .color_id = color_id,
         .depth_id = depth_id,
         .color_level = color_level,
         .depth_level = depth_level,
-        .shadow_rendering = regs.framebuffer.IsShadowRendering(),
+        .color_generation = color_id ? slot_surfaces[color_id].image_generation : 0,
+        .depth_generation = depth_id ? slot_surfaces[depth_id].image_generation : 0,
+        .shadow_rendering = shadow_rendering,
     };
 
     auto [it, new_framebuffer] = framebuffers.try_emplace(fb_params);

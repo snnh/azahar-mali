@@ -34,6 +34,8 @@ struct FramebufferParams {
     SurfaceId depth_id;
     u32 color_level;
     u32 depth_level;
+    u32 color_generation;
+    u32 depth_generation;
     bool shadow_rendering;
     INSERT_PADDING_BYTES(3);
 

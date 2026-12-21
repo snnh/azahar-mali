@@ -520,10 +520,15 @@ bool BlitHelper::BlitDepthStencil(Surface& source, Surface& dest,
     update_queue.AddImageSampler(descriptor_set, 0, 0, source.DepthView(), nearest_sampler);
     update_queue.AddImageSampler(descriptor_set, 1, 0, source.StencilView(), nearest_sampler);
 
+    const bool full_target = blit.dst_level == 0 && blit.dst_rect == dest.GetScaledRect();
+    const vk::RenderPass depth_renderpass =
+        full_target
+            ? renderpass_cache.GetRenderpassWithLoadOp(PixelFormat::Invalid, dest.pixel_format,
+                                                       vk::AttachmentLoadOp::eDontCare)
+            : renderpass_cache.GetRenderpass(PixelFormat::Invalid, dest.pixel_format, false);
     const RenderPass depth_pass = {
         .framebuffer = dest.Framebuffer(),
-        .render_pass =
-            renderpass_cache.GetRenderpass(PixelFormat::Invalid, dest.pixel_format, false),
+        .render_pass = depth_renderpass,
         .render_area = dst_render_area,
     };
     renderpass_cache.BeginRendering(depth_pass);
@@ -663,6 +668,7 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
     });
 
     if (multisample) {
+        dest.MarkMsaaDirty();
         // Resolve the destination image if needed
         ResolveTexture(dest);
     }
@@ -682,8 +688,15 @@ bool BlitHelper::ReinterpretColor16(Surface& source, Surface& dest,
     update_queue.AddImageSampler(descriptor_set, 0, 0, source.ImageView(), nearest_sampler,
                                  vk::ImageLayout::eGeneral);
 
+    const bool full_target = copy.dst_level == 0 && copy.dst_offset.x == 0 &&
+                             copy.dst_offset.y == 0 &&
+                             copy.extent.width == dest.GetScaledWidth() &&
+                             copy.extent.height == dest.GetScaledHeight();
     const auto renderpass =
-        renderpass_cache.GetRenderpass(dest.pixel_format, PixelFormat::Invalid, false);
+        full_target
+            ? renderpass_cache.GetRenderpassWithLoadOp(dest.pixel_format, PixelFormat::Invalid,
+                                                       vk::AttachmentLoadOp::eDontCare)
+            : renderpass_cache.GetRenderpass(dest.pixel_format, PixelFormat::Invalid, false);
     const vk::Pipeline pipeline =
         MakeFilterPipeline(color16_reinterpret_frag[*src_index][*dst_index],
                            single_texture_pipeline_layout, renderpass);
@@ -735,7 +748,7 @@ bool BlitHelper::ReinterpretColor16(Surface& source, Surface& dest,
     const Common::Rectangle<u32> dst_rect{copy.dst_offset.x, copy.dst_offset.y + copy.extent.height,
                                           copy.dst_offset.x + copy.extent.width, copy.dst_offset.y};
     DrawFilter(pipeline, single_texture_pipeline_layout, descriptor_set, dest.Framebuffer(),
-               renderpass, dst_rect, src_rect, source.RealExtent(), 1.0f);
+               renderpass, dst_rect, src_rect, source.RealExtent(), dest.RealExtent(), 1.0f);
     renderpass_cache.EndRendering();
     scheduler.Record([post_barrier, write_stages](vk::CommandBuffer cmdbuf) {
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput, write_stages,
@@ -820,6 +833,10 @@ bool BlitHelper::DepthToBuffer(Surface& source, vk::Buffer buffer,
 }
 
 void BlitHelper::ResolveTexture(Surface& surface) {
+    surface.ClearMsaaDirty();
+    if (surface.Aspect() != vk::ImageAspectFlagBits::eColor) {
+        return;
+    }
 
     scheduler.Record([width = surface.GetScaledWidth(), height = surface.GetScaledHeight(),
                       aspect = surface.Aspect(), access_flags = surface.AccessFlags(),
@@ -1026,7 +1043,8 @@ void BlitHelper::FilterAnime4K(Surface& surface, const VideoCore::TextureBlit& b
     update_queue.AddImageSampler(x_set, 1, 0, source, linear_sampler);
     update_queue.AddImageSampler(x_set, 2, 0, source, linear_sampler);
     DrawFilter(MakeFilterPipeline(x_gradient_frag, layout, xy_renderpass), layout, x_set,
-               images.xy.framebuffer, xy_renderpass, xy_rect, xy_rect, temp_extent, 1.0f);
+               images.xy.framebuffer, xy_renderpass, xy_rect, xy_rect, temp_extent, temp_extent,
+               1.0f);
     barrier();
 
     const auto y_set = three_textures_provider.Commit();
@@ -1035,7 +1053,7 @@ void BlitHelper::FilterAnime4K(Surface& surface, const VideoCore::TextureBlit& b
     update_queue.AddImageSampler(y_set, 2, 0, xy, nearest_sampler);
     DrawFilter(MakeFilterPipeline(y_gradient_frag, layout, lumad_renderpass), layout, y_set,
                images.lumad.framebuffer, lumad_renderpass, lumad_rect, lumad_rect, temp_extent,
-               1.0f);
+               temp_extent, 1.0f);
     barrier();
 
     const auto refine_set = three_textures_provider.Commit();
@@ -1046,7 +1064,7 @@ void BlitHelper::FilterAnime4K(Surface& surface, const VideoCore::TextureBlit& b
                                                            VideoCore::PixelFormat::Invalid, false);
     DrawFilter(MakeFilterPipeline(refine_frag, layout, renderpass), layout, refine_set,
                surface.Framebuffer(), renderpass, blit.dst_rect, blit.src_rect, extent,
-               static_cast<float>(surface.GetResScale()));
+               surface.RealExtent(), static_cast<float>(surface.GetResScale()));
     barrier();
 }
 
@@ -1203,10 +1221,17 @@ void BlitHelper::FilterPass(Surface& surface, vk::Pipeline pipeline, vk::Pipelin
                                  surface.ImageView(ViewType::Sample, Type::Base), linear_sampler,
                                  vk::ImageLayout::eGeneral);
 
-    const auto renderpass = renderpass_cache.GetRenderpass(surface.pixel_format,
-                                                           VideoCore::PixelFormat::Invalid, false);
+    const bool full_target =
+        blit.dst_level == 0 && blit.dst_rect == surface.GetScaledRect();
+    const auto renderpass =
+        full_target
+            ? renderpass_cache.GetRenderpassWithLoadOp(surface.pixel_format,
+                                                       VideoCore::PixelFormat::Invalid,
+                                                       vk::AttachmentLoadOp::eDontCare)
+            : renderpass_cache.GetRenderpass(surface.pixel_format,
+                                             VideoCore::PixelFormat::Invalid, false);
     DrawFilter(pipeline, layout, texture_descriptor_set, surface.Framebuffer(), renderpass,
-               blit.dst_rect, blit.src_rect, surface.RealExtent(false),
+               blit.dst_rect, blit.src_rect, surface.RealExtent(false), surface.RealExtent(),
                static_cast<float>(surface.GetResScale()));
 }
 
@@ -1214,7 +1239,7 @@ void BlitHelper::DrawFilter(vk::Pipeline pipeline, vk::PipelineLayout layout,
                             vk::DescriptorSet descriptor_set, vk::Framebuffer framebuffer,
                             vk::RenderPass renderpass, Common::Rectangle<u32> draw_rect,
                             Common::Rectangle<u32> tex_rect, const VideoCore::Extent& tex_extent,
-                            float res_scale) {
+                            const VideoCore::Extent& framebuffer_extent, float res_scale) {
     const vk::Rect2D area = {
         .offset{
             .x = static_cast<s32>(std::min(draw_rect.left, draw_rect.right)),
@@ -1225,10 +1250,17 @@ void BlitHelper::DrawFilter(vk::Pipeline pipeline, vk::PipelineLayout layout,
             .height = draw_rect.GetHeight(),
         },
     };
+    const vk::Rect2D render_area = {
+        .offset{0, 0},
+        .extent{
+            .width = framebuffer_extent.width,
+            .height = framebuffer_extent.height,
+        },
+    };
     renderpass_cache.BeginRendering(RenderPass{
         .framebuffer = framebuffer,
         .render_pass = renderpass,
-        .render_area = area,
+        .render_area = render_area,
     });
 
     // Normalized coordinates of tex_rect like OpenGL does

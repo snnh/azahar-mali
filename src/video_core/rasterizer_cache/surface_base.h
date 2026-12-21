@@ -86,6 +86,7 @@ private:
 
 public:
     SurfaceFlagBits flags{};
+    u32 image_generation{};
     const Material* material = nullptr;
     SurfaceRegions invalid_regions;
     u32 fill_size = 0;

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <span>
+#include <vector>
 #include "video_core/rasterizer_cache/framebuffer_base.h"
 #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
 #include "video_core/rasterizer_cache/surface_base.h"
@@ -173,7 +174,19 @@ public:
     /// Returns true if the provided pixel format needs convertion
     bool NeedsConversion(const Surface& surface) const;
 
+    /// Remembers that a surface of these guest pixels needed storage usage so future surfaces
+    /// are created with it directly (avoids recreating images every time a surface is evicted).
+    void NoteStorageUse(PAddr addr, u32 width, u32 height, bool r32_view);
+    bool HadStorageUse(PAddr addr, u32 width, u32 height, bool r32_view) const;
+
 private:
+    struct StorageUse {
+        PAddr addr;
+        u32 width;
+        u32 height;
+        bool operator==(const StorageUse&) const = default;
+    };
+
     /// Clears a partial texture rect using a clear rectangle
     void ClearTextureWithRenderpass(Surface& surface, const VideoCore::TextureClear& clear);
 
@@ -185,6 +198,8 @@ private:
     StreamBuffer upload_buffer;
     StreamBuffer download_buffer;
     u32 num_swapchain_images;
+    std::vector<StorageUse> storage_uses;
+    std::vector<StorageUse> storage_r32_uses;
 };
 
 class Surface : public VideoCore::SurfaceBase {
@@ -283,6 +298,19 @@ public:
     /// Scales up the surface to match the new resolution scale and sample-count.
     void ScaleUp(u32 new_scale, u8 new_sample_count);
 
+    /// Marks the Type::MultiSampled image as holding unresolved compute writes.
+    void MarkMsaaDirty() noexcept {
+        msaa_resolve_dirty = (sample_count > 1);
+    }
+
+    void ClearMsaaDirty() noexcept {
+        msaa_resolve_dirty = false;
+    }
+
+    bool NeedsMsaaResolve() const noexcept {
+        return sample_count > 1 && msaa_resolve_dirty;
+    }
+
     /// Returns the bpp of the internal surface format
     u32 GetInternalBytesPerPixel() const;
 
@@ -291,6 +319,20 @@ public:
 
     /// Returns the pipeline stage flags indicative of the surface
     vk::PipelineStageFlags PipelineStageFlags() const noexcept;
+
+    /// Whether the surface images currently have storage usage / an R32 storage view.
+    bool HasStorageUsage() const noexcept {
+        return has_storage_usage;
+    }
+
+    bool HasR32View() const noexcept {
+        return has_r32_view;
+    }
+
+    /// Gives the surface images storage usage (and an R32Uint view when r32_view is true).
+    /// Recreates the images while preserving their contents when needed. Returns false when the
+    /// format/device cannot use storage images.
+    bool MakeStorageCapable(bool r32_view);
 
 private:
     /// Performs blit between the scaled/unscaled images
@@ -315,6 +357,14 @@ public:
     vk::UniqueImageView storage_view;
     bool is_framebuffer{};
     bool is_storage{};
+    /// True when the multisampled image has unresolved writes not copied to Type::Current.
+    bool msaa_resolve_dirty{};
+    bool has_image_params{};
+    bool has_storage_usage{};
+    bool has_r32_view{};
+    bool image_format_list{};
+    vk::ImageUsageFlags image_usage{};
+    vk::ImageCreateFlags image_create_flags{};
 };
 
 class Framebuffer : public VideoCore::FramebufferParams {
@@ -380,6 +430,14 @@ public:
 
     [[nodiscard]] vk::RenderPass RenderPass() const noexcept {
         return render_pass;
+    }
+
+    u32 GetWidth() const noexcept {
+        return width;
+    }
+
+    u32 GetHeight() const noexcept {
+        return height;
     }
 
     u32 Scale() const noexcept {

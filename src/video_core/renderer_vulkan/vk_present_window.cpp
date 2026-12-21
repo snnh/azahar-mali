@@ -371,32 +371,36 @@ void PresentWindow::NotifySurfaceChanged() {
 }
 
 void PresentWindow::CopyToSwapchain(Frame* frame) {
-    const auto recreate_swapchain = [&] {
+    const auto recreate_swapchain = [&](bool wait_for_surface) {
 #ifdef ANDROID
         {
             std::unique_lock lock{recreate_surface_mutex};
-            recreate_surface_cv.wait(lock, [this]() { return surface != next_surface; });
-            surface = next_surface;
+            if (surface != next_surface) {
+                surface = next_surface;
+            } else if (wait_for_surface) {
+                recreate_surface_cv.wait(lock, [this]() { return surface != next_surface; });
+                surface = next_surface;
+            }
         }
+#else
+        (void)wait_for_surface;
 #endif
         std::scoped_lock submit_lock{scheduler.submit_mutex};
         graphics_queue.waitIdle();
         swapchain.Create(frame->width, frame->height, surface, low_refresh_rate);
     };
 
-#ifndef ANDROID
     const bool use_vsync = Settings::values.use_vsync.GetValue();
     const bool size_changed =
         swapchain.GetWidth() != frame->width || swapchain.GetHeight() != frame->height;
     const bool vsync_changed = vsync_enabled != use_vsync;
     if (vsync_changed || size_changed) [[unlikely]] {
         vsync_enabled = use_vsync;
-        recreate_swapchain();
+        recreate_swapchain(false);
     }
-#endif
 
     while (!swapchain.AcquireNextImage()) {
-        recreate_swapchain();
+        recreate_swapchain(true);
     }
 
     const vk::Image swapchain_image = swapchain.Image();
@@ -463,7 +467,13 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
                            vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
                            {}, {}, pre_barriers);
 
-    if (blit_supported) {
+    // A 1:1 present needs no filtering; a plain image copy is cheaper than a blit on mobile
+    // tilers and also works when the surface driver lacks blit support.
+    if (frame->width == extent.width && frame->height == extent.height) {
+        cmdbuf.copyImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
+                         vk::ImageLayout::eTransferDstOptimal,
+                         MakeImageCopy(frame->width, frame->height, extent.width, extent.height));
+    } else if (blit_supported) {
         cmdbuf.blitImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
                          vk::ImageLayout::eTransferDstOptimal,
                          MakeImageBlit(frame->width, frame->height, extent.width, extent.height),

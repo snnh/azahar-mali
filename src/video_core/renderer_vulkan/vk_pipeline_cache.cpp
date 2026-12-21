@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
 #include <boost/container/static_vector.hpp>
 
 #include "common/common_paths.h"
@@ -86,7 +87,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                              RenderManager& renderpass_cache_, DescriptorUpdateQueue& update_queue_)
     : instance{instance_}, scheduler{scheduler_}, renderpass_cache{renderpass_cache_},
       update_queue{update_queue_},
-      num_worker_threads{std::max(std::thread::hardware_concurrency(), 2U) / 2},
+      num_worker_threads{std::clamp(std::max(std::thread::hardware_concurrency(), 2U) / 2, 1U, 4U)},
       pipeline_workers{num_worker_threads, "Pipeline workers"},
       shader_workers{num_worker_threads, "Shader workers"},
       descriptor_heaps{
@@ -176,7 +177,11 @@ void PipelineCache::SwitchCache(u64 title_id, const std::atomic_bool& stop_loadi
     // Make sure we have a valid pipeline cache before switching
     if (!driver_pipeline_cache) {
         vk::PipelineCacheCreateInfo cache_info{};
+        if (instance.IsPipelineCreationCacheControlSupported()) {
+            cache_info.flags = vk::PipelineCacheCreateFlagBits::eExternallySynchronizedEXT;
+        }
         try {
+            std::scoped_lock cache_lock{driver_pipeline_cache_mutex};
             driver_pipeline_cache = instance.GetDevice().createPipelineCacheUnique(cache_info);
         } catch (const vk::SystemError& err) {
             LOG_ERROR(Render_Vulkan, "Failed to create pipeline cache: {}", err.what());
@@ -235,6 +240,9 @@ std::string PipelineCache::GetLoadFlagPath(u64 title_id) const {
 void PipelineCache::LoadDriverPipelineDiskCache(
     const std::atomic_bool& stop_loading, const VideoCore::DiskResourceLoadCallback& callback) {
     vk::PipelineCacheCreateInfo cache_info{};
+    if (instance.IsPipelineCreationCacheControlSupported()) {
+        cache_info.flags = vk::PipelineCacheCreateFlagBits::eExternallySynchronizedEXT;
+    }
 
     if (callback) {
         callback(VideoCore::LoadCallbackStage::Build, 0, 1, "Driver Pipeline Cache");
@@ -242,19 +250,22 @@ void PipelineCache::LoadDriverPipelineDiskCache(
 
     auto load_cache = [this, &cache_info, &callback](bool allow_fallback) {
         const vk::Device device = instance.GetDevice();
-        try {
-            driver_pipeline_cache = device.createPipelineCacheUnique(cache_info);
-        } catch (const vk::SystemError& err) {
-            LOG_ERROR(Render_Vulkan, "Failed to create pipeline cache: {}", err.what());
-            if (allow_fallback) {
-                // Fall back to empty cache
-                cache_info.initialDataSize = 0;
-                cache_info.pInitialData = nullptr;
-                try {
-                    driver_pipeline_cache = device.createPipelineCacheUnique(cache_info);
-                } catch (const vk::SystemError& err) {
-                    LOG_ERROR(Render_Vulkan, "Failed to create fallback pipeline cache: {}",
-                              err.what());
+        {
+            std::scoped_lock cache_lock{driver_pipeline_cache_mutex};
+            try {
+                driver_pipeline_cache = device.createPipelineCacheUnique(cache_info);
+            } catch (const vk::SystemError& err) {
+                LOG_ERROR(Render_Vulkan, "Failed to create pipeline cache: {}", err.what());
+                if (allow_fallback) {
+                    // Fall back to empty cache
+                    cache_info.initialDataSize = 0;
+                    cache_info.pInitialData = nullptr;
+                    try {
+                        driver_pipeline_cache = device.createPipelineCacheUnique(cache_info);
+                    } catch (const vk::SystemError& err) {
+                        LOG_ERROR(Render_Vulkan, "Failed to create fallback pipeline cache: {}",
+                                  err.what());
+                    }
                 }
             }
         }
@@ -311,10 +322,26 @@ void PipelineCache::LoadDriverPipelineDiskCache(
     load_cache(true);
 }
 
+void PipelineCache::RequestSaveDriverPipelineCache() {
+    if (!Settings::values.use_disk_shader_cache) {
+        return;
+    }
+    pipeline_workers.QueueWork([this] { SaveDriverPipelineDiskCache(); });
+}
+
 void PipelineCache::SaveDriverPipelineDiskCache() {
     // Save Vulkan pipeline cache
-    if (!Settings::values.use_disk_shader_cache || !driver_pipeline_cache) {
+    if (!Settings::values.use_disk_shader_cache) {
         return;
+    }
+
+    std::vector<u8> cache_data;
+    {
+        std::scoped_lock cache_lock{driver_pipeline_cache_mutex};
+        if (!driver_pipeline_cache) {
+            return;
+        }
+        cache_data = instance.GetDevice().getPipelineCacheData(*driver_pipeline_cache);
     }
 
     const auto cache_dir = GetPipelineCacheDir();
@@ -331,13 +358,12 @@ void PipelineCache::SaveDriverPipelineDiskCache() {
         LOG_ERROR(Render_Vulkan, "Unable to open pipeline cache for writing");
         return;
     }
-
-    const vk::Device device = instance.GetDevice();
-    const auto cache_data = device.getPipelineCacheData(*driver_pipeline_cache);
     if (cache_file.WriteBytes(cache_data.data(), cache_data.size()) != cache_data.size()) {
         LOG_ERROR(Render_Vulkan, "Error during pipeline cache write");
         return;
     }
+    LOG_INFO(Render_Vulkan, "Saved pipeline cache for title_id={:016X} with size {} KB", program_id,
+             cache_data.size() / 1024);
 }
 
 void PipelineCache::LoadDiskCache(const std::atomic_bool& stop_loading,
@@ -422,7 +448,10 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
 
     const bool is_dirty = scheduler.IsStateDirty(StateFlags::Pipeline);
     const bool pipeline_dirty = (current_pipeline != pipeline) || is_dirty;
-    scheduler.Record([this, is_dirty, pipeline_dirty, pipeline,
+    const bool bind_descriptors = is_dirty || !descriptor_sets_bound ||
+                                  bound_descriptor_sets != last_bound_descriptor_sets ||
+                                  offsets != last_bound_offsets;
+    scheduler.Record([this, is_dirty, pipeline_dirty, pipeline, bind_descriptors,
                       current_dynamic = current_info.dynamic_info, dynamic = info.dynamic_info,
                       descriptor_sets = bound_descriptor_sets, offsets = offsets,
                       current_rasterization = current_info.state.rasterization,
@@ -567,10 +596,15 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
             cmdbuf.setColorWriteMaskEXT(0, static_cast<vk::ColorComponentFlags>(write_mask));
         }
 
-        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0,
-                                  descriptor_sets, offsets);
+        if (bind_descriptors) {
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0,
+                                      descriptor_sets, offsets);
+        }
     });
 
+    last_bound_descriptor_sets = bound_descriptor_sets;
+    last_bound_offsets = offsets;
+    descriptor_sets_bound = true;
     current_info = info;
     current_pipeline = pipeline;
     scheduler.MarkStateNonDirty(StateFlags::Pipeline | StateFlags::DescriptorSets);

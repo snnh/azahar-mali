@@ -64,6 +64,9 @@ public:
     // if second == true then it is the second screen
     virtual void NotifySurfaceChanged(bool second) {}
 
+    /// Requests the backend to persist runtime pipeline caches (e.g. app backgrounded)
+    virtual void SavePipelineCache() {}
+
     /// Returns the resolution scale factor relative to the native 3DS screen resolution
     u32 GetResolutionScaleFactor();
 

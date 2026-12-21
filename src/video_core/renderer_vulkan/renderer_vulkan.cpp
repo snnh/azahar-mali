@@ -110,37 +110,87 @@ static bool IsLowRefreshRate() {
     return false;
 }
 
-std::vector<u8> ScaleRGBA(const std::vector<u8>& src, u32 sw, u32 sh, u32 dw, u32 dh) {
-    std::vector<u8> dst(static_cast<std::size_t>(dw) * dh * 4);
-    const f32 scale_x = static_cast<f32>(sw) / static_cast<f32>(dw);
-    const f32 scale_y = static_cast<f32>(sh) / static_cast<f32>(dh);
-    for (u32 y = 0; y < dh; ++y) {
-        const f32 fy = std::clamp((y + 0.5f) * scale_y - 0.5f, 0.0f,
-                                  static_cast<f32>(sh - 1));
-        const u32 y0 = static_cast<u32>(std::floor(fy));
-        const u32 y1 = std::min(y0 + 1, sh - 1);
-        const f32 wy = fy - static_cast<f32>(y0);
-        for (u32 x = 0; x < dw; ++x) {
-            const f32 fx = std::clamp((x + 0.5f) * scale_x - 0.5f, 0.0f,
-                                      static_cast<f32>(sw - 1));
-            const u32 x0 = static_cast<u32>(std::floor(fx));
-            const u32 x1 = std::min(x0 + 1, sw - 1);
-            const f32 wx = fx - static_cast<f32>(x0);
-            const u8* p00 = src.data() + (static_cast<std::size_t>(y0) * sw + x0) * 4;
-            const u8* p10 = src.data() + (static_cast<std::size_t>(y0) * sw + x1) * 4;
-            const u8* p01 = src.data() + (static_cast<std::size_t>(y1) * sw + x0) * 4;
-            const u8* p11 = src.data() + (static_cast<std::size_t>(y1) * sw + x1) * 4;
-            u8* out = dst.data() + (static_cast<std::size_t>(y) * dw + x) * 4;
-            for (u32 c = 0; c < 3; ++c) {
-                const f32 top = p00[c] * (1.0f - wx) + p10[c] * wx;
-                const f32 bottom = p01[c] * (1.0f - wx) + p11[c] * wx;
-                const f32 value = top * (1.0f - wy) + bottom * wy;
-                out[c] = static_cast<u8>(std::clamp(std::lround(value), 0L, 255L));
+std::vector<u8> DownsampleScreenRGBA(const u8* raw, u32 src_w, u32 src_h, vk::Format format,
+                                    u32 width, u32 height) {
+    const auto bytes_per_pixel =
+        format == vk::Format::eB8G8R8Unorm ? std::size_t{3} : std::size_t{4};
+    const auto read_rgb = [&](u32 x, u32 y, f32& r, f32& g, f32& b) {
+        const u8* src = raw + (static_cast<std::size_t>(y) * src_w + x) * bytes_per_pixel;
+        if (format == vk::Format::eR8G8B8A8Unorm) {
+            r = src[0];
+            g = src[1];
+            b = src[2];
+        } else {
+            r = src[2];
+            g = src[1];
+            b = src[0];
+        }
+    };
+
+    std::vector<u8> rgba(static_cast<std::size_t>(width) * height * 4);
+    if (src_w == width && src_h == height) {
+        for (std::size_t i = 0; i < static_cast<std::size_t>(width) * height; ++i) {
+            f32 r;
+            f32 g;
+            f32 b;
+            read_rgb(static_cast<u32>(i % width), static_cast<u32>(i / width), r, g, b);
+            u8* dst = rgba.data() + i * 4;
+            dst[0] = static_cast<u8>(std::lround(r));
+            dst[1] = static_cast<u8>(std::lround(g));
+            dst[2] = static_cast<u8>(std::lround(b));
+            dst[3] = 255;
+        }
+        return rgba;
+    }
+
+    const f32 sx_scale = static_cast<f32>(src_w) / width;
+    const f32 sy_scale = static_cast<f32>(src_h) / height;
+    for (u32 dy = 0; dy < height; ++dy) {
+        const f32 y0 = dy * sy_scale;
+        const f32 y1 = (dy + 1) * sy_scale;
+        const int sy0 = static_cast<int>(std::floor(y0));
+        const int sy1 = std::min(static_cast<int>(std::ceil(y1)), static_cast<int>(src_h));
+        for (u32 dx = 0; dx < width; ++dx) {
+            const f32 x0 = dx * sx_scale;
+            const f32 x1 = (dx + 1) * sx_scale;
+            const int sx0 = static_cast<int>(std::floor(x0));
+            const int sx1 = std::min(static_cast<int>(std::ceil(x1)), static_cast<int>(src_w));
+            f64 r_sum = 0.0;
+            f64 g_sum = 0.0;
+            f64 b_sum = 0.0;
+            f64 weight_sum = 0.0;
+            for (int sy = sy0; sy < sy1; ++sy) {
+                const f32 wy = std::max(0.0f, std::min(y1, static_cast<f32>(sy + 1)) -
+                                                   std::max(y0, static_cast<f32>(sy)));
+                if (wy <= 0.0f) {
+                    continue;
+                }
+                for (int sx = sx0; sx < sx1; ++sx) {
+                    const f32 wx = std::max(0.0f, std::min(x1, static_cast<f32>(sx + 1)) -
+                                                       std::max(x0, static_cast<f32>(sx)));
+                    if (wx <= 0.0f) {
+                        continue;
+                    }
+                    f32 r;
+                    f32 g;
+                    f32 b;
+                    read_rgb(static_cast<u32>(sx), static_cast<u32>(sy), r, g, b);
+                    const f64 w = static_cast<f64>(wx) * wy;
+                    r_sum += r * w;
+                    g_sum += g * w;
+                    b_sum += b * w;
+                    weight_sum += w;
+                }
             }
-            out[3] = 255;
+            u8* dst = rgba.data() + (static_cast<std::size_t>(dy) * width + dx) * 4;
+            const f64 inv = weight_sum > 0.0 ? 1.0 / weight_sum : 0.0;
+            dst[0] = static_cast<u8>(std::clamp(std::lround(r_sum * inv), 0L, 255L));
+            dst[1] = static_cast<u8>(std::clamp(std::lround(g_sum * inv), 0L, 255L));
+            dst[2] = static_cast<u8>(std::clamp(std::lround(b_sum * inv), 0L, 255L));
+            dst[3] = 255;
         }
     }
-    return dst;
+    return rgba;
 }
 
 } // Anonymous namespace
@@ -181,12 +231,29 @@ RendererVulkan::~RendererVulkan() {
     main_present_window.WaitPresent();
     device.waitIdle();
 
-    if (ai_staging_buffer) {
-        vmaDestroyBuffer(instance.GetAllocator(), ai_staging_buffer, ai_staging_allocation);
-        ai_staging_buffer = nullptr;
-        ai_staging_allocation = VK_NULL_HANDLE;
-        ai_staging_mapped = nullptr;
-        ai_staging_size = 0;
+    for (auto& slot : ai_staging_slots) {
+        if (slot.buffer) {
+            vmaDestroyBuffer(instance.GetAllocator(), slot.buffer, slot.allocation);
+            slot.buffer = nullptr;
+            slot.allocation = VK_NULL_HANDLE;
+            slot.mapped = nullptr;
+            slot.size = 0;
+        }
+    }
+    if (ai_readback_image) {
+        vmaDestroyImage(instance.GetAllocator(), ai_readback_image, ai_readback_allocation);
+        ai_readback_image = nullptr;
+        ai_readback_allocation = VK_NULL_HANDLE;
+    }
+    if (ai_upload_texture.image_view) {
+        device.destroyImageView(ai_upload_texture.image_view);
+        ai_upload_texture.image_view = nullptr;
+    }
+    if (ai_upload_texture.image) {
+        vmaDestroyImage(instance.GetAllocator(), ai_upload_texture.image,
+                        ai_upload_texture.allocation);
+        ai_upload_texture.image = nullptr;
+        ai_upload_texture.allocation = VK_NULL_HANDLE;
     }
     for (auto& info : ai_textures) {
         if (info.image_view) {
@@ -253,6 +320,11 @@ void RendererVulkan::PrepareRendertarget() {
 }
 
 bool RendererVulkan::ShouldUpscaleScreen(u32 screen_id) const {
+    // Screen selection only applies to the FSR 1 presentation pass. When FSR is off, SwinIR
+    // (a texture filter) must still be allowed to process every enabled screen.
+    if (Settings::values.upscaling_mode.GetValue() != Settings::UpscalingMode::Fsr1Easu) {
+        return true;
+    }
     const auto screen = Settings::values.upscaling_screen.GetValue();
     if (screen == Settings::UpscalingScreen::Both) {
         return true;
@@ -264,16 +336,34 @@ bool RendererVulkan::ShouldUpscaleScreen(u32 screen_id) const {
     return is_bottom;
 }
 
-bool RendererVulkan::EnsureAiStagingBuffer(std::size_t size) {
-    if (ai_staging_buffer && ai_staging_size >= size) {
+void RendererVulkan::RefreshAiStagingSlots() {
+    auto* semaphore = scheduler.GetMasterSemaphore();
+    semaphore->Refresh();
+    for (auto& slot : ai_staging_slots) {
+        if (slot.in_use && slot.tick != 0 && semaphore->IsFree(slot.tick)) {
+            slot.in_use = false;
+            slot.tick = 0;
+        }
+    }
+}
+
+bool RendererVulkan::EnsureAiStagingSlot(std::size_t index, std::size_t size) {
+    if (index >= ai_staging_slots.size()) {
+        return false;
+    }
+    auto& slot = ai_staging_slots[index];
+    if (slot.in_use) {
+        return false;
+    }
+    if (slot.buffer && slot.size >= size) {
         return true;
     }
-    if (ai_staging_buffer) {
-        vmaDestroyBuffer(instance.GetAllocator(), ai_staging_buffer, ai_staging_allocation);
-        ai_staging_buffer = nullptr;
-        ai_staging_allocation = VK_NULL_HANDLE;
-        ai_staging_mapped = nullptr;
-        ai_staging_size = 0;
+    if (slot.buffer) {
+        vmaDestroyBuffer(instance.GetAllocator(), slot.buffer, slot.allocation);
+        slot.buffer = nullptr;
+        slot.allocation = VK_NULL_HANDLE;
+        slot.mapped = nullptr;
+        slot.size = 0;
     }
 
     const VkBufferCreateInfo buffer_info = {
@@ -300,15 +390,101 @@ bool RendererVulkan::EnsureAiStagingBuffer(std::size_t size) {
         LOG_ERROR(Render_Vulkan, "Failed to allocate AI staging buffer ({})", result);
         return false;
     }
-    ai_staging_buffer = vk::Buffer{unsafe_buffer};
-    ai_staging_allocation = allocation;
-    ai_staging_mapped = mapped_info.pMappedData;
-    ai_staging_size = size;
+    slot.buffer = vk::Buffer{unsafe_buffer};
+    slot.allocation = allocation;
+    slot.mapped = mapped_info.pMappedData;
+    slot.size = size;
+    slot.tick = 0;
     return true;
 }
 
-bool RendererVulkan::ReadScreenRGBA(const ScreenInfo& info, std::vector<u8>& rgba, u32& width,
-                                    u32& height) {
+std::optional<std::size_t> RendererVulkan::AcquireAiStagingSlot(std::size_t size) {
+    RefreshAiStagingSlots();
+    for (std::size_t i = 0; i < ai_staging_slots.size(); ++i) {
+        if (ai_staging_slots[i].in_use) {
+            continue;
+        }
+        if (!EnsureAiStagingSlot(i, size)) {
+            return std::nullopt;
+        }
+        ai_staging_slots[i].in_use = true;
+        ai_staging_slots[i].tick = 0;
+        return i;
+    }
+
+    // Backpressure: wait only for the oldest in-flight upload/readback slot.
+    bool found = false;
+    u64 oldest = 0;
+    for (const auto& slot : ai_staging_slots) {
+        if (slot.in_use && slot.tick != 0 && (!found || slot.tick < oldest)) {
+            oldest = slot.tick;
+            found = true;
+        }
+    }
+    if (found) {
+        scheduler.Wait(oldest);
+        RefreshAiStagingSlots();
+        for (std::size_t i = 0; i < ai_staging_slots.size(); ++i) {
+            if (ai_staging_slots[i].in_use) {
+                continue;
+            }
+            if (!EnsureAiStagingSlot(i, size)) {
+                return std::nullopt;
+            }
+            ai_staging_slots[i].in_use = true;
+            ai_staging_slots[i].tick = 0;
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+bool RendererVulkan::EnsureAiReadbackImage(u32 width, u32 height) {
+    if (ai_readback_image && ai_readback_width == width && ai_readback_height == height) {
+        return true;
+    }
+    if (ai_readback_image) {
+        scheduler.Finish();
+        vmaDestroyImage(instance.GetAllocator(), ai_readback_image, ai_readback_allocation);
+        ai_readback_image = nullptr;
+        ai_readback_allocation = VK_NULL_HANDLE;
+    }
+
+    constexpr vk::Format format = vk::Format::eR8G8B8A8Unorm;
+    const vk::ImageCreateInfo image_info = {
+        .imageType = vk::ImageType::e2D,
+        .format = format,
+        .extent = {width, height, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = vk::SampleCountFlagBits::e1,
+        .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc,
+    };
+    const VmaAllocationCreateInfo alloc_info = {
+        .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        .requiredFlags = 0,
+        .preferredFlags = 0,
+        .pool = VK_NULL_HANDLE,
+        .pUserData = nullptr,
+    };
+    VkImage unsafe_image{};
+    VmaAllocation allocation{};
+    VkImageCreateInfo unsafe_info = static_cast<VkImageCreateInfo>(image_info);
+    if (vmaCreateImage(instance.GetAllocator(), &unsafe_info, &alloc_info, &unsafe_image,
+                       &allocation, nullptr) != VK_SUCCESS) {
+        LOG_ERROR(Render_Vulkan, "Failed to allocate SwinIR readback image");
+        return false;
+    }
+    ai_readback_image = vk::Image{unsafe_image};
+    ai_readback_allocation = allocation;
+    ai_readback_width = width;
+    ai_readback_height = height;
+    ai_readback_layout_general = false;
+    return true;
+}
+
+bool RendererVulkan::StartAiReadback(u32 screen_id, const ScreenInfo& info) {
     const u32 src_w = info.source_width;
     const u32 src_h = info.source_height;
     if (!info.source_image || src_w < 240 || src_h < 320) {
@@ -358,8 +534,8 @@ bool RendererVulkan::ReadScreenRGBA(const ScreenInfo& info, std::vector<u8>& rgb
         return false;
     }
 
-    const auto format_props =
-        instance.GetPhysicalDevice().getFormatProperties(info.source_format);
+    const auto physical_device = instance.GetPhysicalDevice();
+    const auto format_props = physical_device.getFormatProperties(info.source_format);
     if (!(format_props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eTransferSrc)) {
         if (!ai_format_warned) {
             ai_format_warned = true;
@@ -369,291 +545,569 @@ bool RendererVulkan::ReadScreenRGBA(const ScreenInfo& info, std::vector<u8>& rgb
         return false;
     }
 
-    const std::size_t raw_size =
-        static_cast<std::size_t>(src_w) * src_h * bytes_per_pixel;
-    if (!EnsureAiStagingBuffer(raw_size)) {
-        return false;
-    }
+    constexpr vk::Format readback_format = vk::Format::eR8G8B8A8Unorm;
+    const auto readback_props = physical_device.getFormatProperties(readback_format);
+    const bool can_gpu_downsample =
+        (format_props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eBlitSrc) &&
+        (format_props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImageFilterLinear) &&
+        (readback_props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eBlitDst) &&
+        (readback_props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eTransferDst) &&
+        (readback_props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eTransferSrc);
 
-    renderpass_cache.EndRendering();
-    scheduler.Record([this, image = info.source_image, w = src_w, h = src_h](vk::CommandBuffer cmdbuf) {
-        const vk::ImageSubresourceRange range = {
-            .aspectMask = vk::ImageAspectFlagBits::eColor,
-            .baseMipLevel = 0,
-            .levelCount = 1,
-            .baseArrayLayer = 0,
-            .layerCount = 1,
-        };
-        const vk::ImageMemoryBarrier pre_barrier = {
-            .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
-            .dstAccessMask = vk::AccessFlagBits::eTransferRead,
-            .oldLayout = vk::ImageLayout::eGeneral,
-            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = range,
-        };
-        const vk::ImageMemoryBarrier post_barrier = {
-            .srcAccessMask = vk::AccessFlagBits::eTransferRead,
-            .dstAccessMask = vk::AccessFlagBits::eMemoryWrite,
-            .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
-            .newLayout = vk::ImageLayout::eGeneral,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = range,
-        };
-        const vk::BufferImageCopy copy = {
-            .bufferOffset = 0,
-            .bufferRowLength = 0,
-            .bufferImageHeight = 0,
-            .imageSubresource =
-                {
-                    .aspectMask = vk::ImageAspectFlagBits::eColor,
-                    .mipLevel = 0,
-                    .baseArrayLayer = 0,
-                    .layerCount = 1,
-                },
-            .imageOffset = {0, 0, 0},
-            .imageExtent = {w, h, 1},
-        };
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-                               vk::PipelineStageFlagBits::eTransfer,
-                               vk::DependencyFlagBits::eByRegion, {}, {}, pre_barrier);
-        cmdbuf.copyImageToBuffer(image, vk::ImageLayout::eTransferSrcOptimal, ai_staging_buffer,
-                                 copy);
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-                               vk::PipelineStageFlagBits::eAllCommands,
-                               vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
-    });
-    scheduler.Finish();
-    vmaInvalidateAllocation(instance.GetAllocator(), ai_staging_allocation, 0, raw_size);
-
-    const auto* raw = static_cast<const u8*>(ai_staging_mapped);
-    if (!raw) {
-        return false;
-    }
-
-    const auto read_rgb = [&](u32 x, u32 y, f32& r, f32& g, f32& b) {
-        const u8* src = raw + (static_cast<std::size_t>(y) * src_w + x) * bytes_per_pixel;
-        if (info.source_format == vk::Format::eR8G8B8A8Unorm) {
-            r = src[0];
-            g = src[1];
-            b = src[2];
-        } else if (info.source_format == vk::Format::eB8G8R8Unorm) {
-            r = src[2];
-            g = src[1];
-            b = src[0];
-        } else {
-            r = src[2];
-            g = src[1];
-            b = src[0];
-        }
-    };
-
-    width = 240;
-    height = native_height;
-    rgba.resize(static_cast<std::size_t>(width) * height * 4);
-
-    if (src_w == width && src_h == height) {
-        for (std::size_t i = 0; i < static_cast<std::size_t>(width) * height; ++i) {
-            f32 r;
-            f32 g;
-            f32 b;
-            read_rgb(static_cast<u32>(i % width), static_cast<u32>(i / width), r, g, b);
-            u8* dst = rgba.data() + i * 4;
-            dst[0] = static_cast<u8>(std::lround(r));
-            dst[1] = static_cast<u8>(std::lround(g));
-            dst[2] = static_cast<u8>(std::lround(b));
-            dst[3] = 255;
-        }
-    } else {
-        const f32 sx_scale = static_cast<f32>(src_w) / width;
-        const f32 sy_scale = static_cast<f32>(src_h) / height;
-        for (u32 dy = 0; dy < height; ++dy) {
-            const f32 y0 = dy * sy_scale;
-            const f32 y1 = (dy + 1) * sy_scale;
-            const int sy0 = static_cast<int>(std::floor(y0));
-            const int sy1 = std::min(static_cast<int>(std::ceil(y1)), static_cast<int>(src_h));
-            for (u32 dx = 0; dx < width; ++dx) {
-                const f32 x0 = dx * sx_scale;
-                const f32 x1 = (dx + 1) * sx_scale;
-                const int sx0 = static_cast<int>(std::floor(x0));
-                const int sx1 = std::min(static_cast<int>(std::ceil(x1)), static_cast<int>(src_w));
-                f64 r_sum = 0.0;
-                f64 g_sum = 0.0;
-                f64 b_sum = 0.0;
-                f64 weight_sum = 0.0;
-                for (int sy = sy0; sy < sy1; ++sy) {
-                    const f32 wy =
-                        std::max(0.0f, std::min(y1, static_cast<f32>(sy + 1)) -
-                                           std::max(y0, static_cast<f32>(sy)));
-                    if (wy <= 0.0f) {
-                        continue;
-                    }
-                    for (int sx = sx0; sx < sx1; ++sx) {
-                        const f32 wx =
-                            std::max(0.0f, std::min(x1, static_cast<f32>(sx + 1)) -
-                                               std::max(x0, static_cast<f32>(sx)));
-                        if (wx <= 0.0f) {
-                            continue;
-                        }
-                        f32 r;
-                        f32 g;
-                        f32 b;
-                        read_rgb(static_cast<u32>(sx), static_cast<u32>(sy), r, g, b);
-                        const f64 w = static_cast<f64>(wx) * wy;
-                        r_sum += r * w;
-                        g_sum += g * w;
-                        b_sum += b * w;
-                        weight_sum += w;
-                    }
-                }
-                u8* dst = rgba.data() + (static_cast<std::size_t>(dy) * width + dx) * 4;
-                const f64 inv = weight_sum > 0.0 ? 1.0 / weight_sum : 0.0;
-                dst[0] = static_cast<u8>(std::clamp(std::lround(r_sum * inv), 0L, 255L));
-                dst[1] = static_cast<u8>(std::clamp(std::lround(g_sum * inv), 0L, 255L));
-                dst[2] = static_cast<u8>(std::clamp(std::lround(b_sum * inv), 0L, 255L));
-                dst[3] = 255;
-            }
-        }
-    }
-
-    if (src_w != 240 && (ai_last_source_width != src_w || ai_last_source_height != src_h)) {
-        ai_last_source_width = src_w;
-        ai_last_source_height = src_h;
-        LOG_INFO(Render_Vulkan,
-                 "SwinIR sampled {}x{} framebuffer to 240x{} for model input (supersampling)",
-                 src_w, src_h, native_height);
-    }
-    return true;
-}
-bool RendererVulkan::UploadAiTexture(u32 screen_id, const u8* data, u32 width, u32 height) {
-    if (screen_id >= ai_textures.size() || !data || width == 0 || height == 0) {
-        return false;
-    }
-    TextureInfo& texture = ai_textures[screen_id];
-    const vk::Device device = instance.GetDevice();
-    const bool recreate = !texture.image || texture.width != width || texture.height != height;
-    if (recreate) {
-        scheduler.Finish();
-        if (texture.image_view) {
-            device.destroyImageView(texture.image_view);
-            texture.image_view = nullptr;
-        }
-        if (texture.image) {
-            vmaDestroyImage(instance.GetAllocator(), texture.image, texture.allocation);
-            texture.image = nullptr;
-            texture.allocation = VK_NULL_HANDLE;
-        }
-
-        constexpr vk::Format format = vk::Format::eR8G8B8A8Unorm;
-        const vk::ImageCreateInfo image_info = {
-            .imageType = vk::ImageType::e2D,
-            .format = format,
-            .extent = {width, height, 1},
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = vk::SampleCountFlagBits::e1,
-            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
-        };
-        const VmaAllocationCreateInfo alloc_info = {
-            .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
-            .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-            .requiredFlags = 0,
-            .preferredFlags = 0,
-            .pool = VK_NULL_HANDLE,
-            .pUserData = nullptr,
-        };
-        VkImage unsafe_image{};
-        VmaAllocation allocation{};
-        VkImageCreateInfo unsafe_info = static_cast<VkImageCreateInfo>(image_info);
-        if (vmaCreateImage(instance.GetAllocator(), &unsafe_info, &alloc_info, &unsafe_image,
-                           &allocation, nullptr) != VK_SUCCESS) {
-            LOG_ERROR(Render_Vulkan, "Failed to allocate SwinIR output texture");
+    const u32 width = 240;
+    const u32 height = native_height;
+    std::size_t raw_size = 0;
+    if (can_gpu_downsample) {
+        if (!EnsureAiReadbackImage(width, height)) {
             return false;
         }
-        texture.image = vk::Image{unsafe_image};
-        texture.allocation = allocation;
-        texture.width = width;
-        texture.height = height;
-        const vk::ImageViewCreateInfo view_info = {
-            .image = texture.image,
-            .viewType = vk::ImageViewType::e2D,
-            .format = format,
-            .subresourceRange{
+        raw_size = static_cast<std::size_t>(width) * height * 4;
+    } else {
+        raw_size = static_cast<std::size_t>(src_w) * src_h * bytes_per_pixel;
+    }
+
+    const auto slot_index = AcquireAiStagingSlot(raw_size);
+    if (!slot_index) {
+        return false;
+    }
+    auto& slot = ai_staging_slots[*slot_index];
+
+    renderpass_cache.EndRendering();
+    if (can_gpu_downsample) {
+        const bool readback_layout_general = ai_readback_layout_general;
+        scheduler.Record([this, image = info.source_image, src_w, src_h, width, height,
+                          readback_image = ai_readback_image, staging = slot.buffer,
+                          readback_layout_general](vk::CommandBuffer cmdbuf) {
+            const vk::ImageSubresourceRange range = {
                 .aspectMask = vk::ImageAspectFlagBits::eColor,
                 .baseMipLevel = 0,
                 .levelCount = 1,
                 .baseArrayLayer = 0,
                 .layerCount = 1,
-            },
-        };
-        texture.image_view = device.createImageView(view_info);
-    }
+            };
+            const vk::ImageMemoryBarrier src_pre{
+                .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = range,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::PipelineStageFlagBits::eTransfer,
+                                   vk::DependencyFlagBits::eByRegion, {}, {}, src_pre);
 
-    const std::size_t size = static_cast<std::size_t>(width) * height * 4;
-    if (!EnsureAiStagingBuffer(size)) {
-        return false;
-    }
-    std::memcpy(ai_staging_mapped, data, size);
-    vmaFlushAllocation(instance.GetAllocator(), ai_staging_allocation, 0, size);
+            const vk::ImageMemoryBarrier readback_pre{
+                .srcAccessMask = vk::AccessFlagBits::eNone,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .oldLayout = readback_layout_general ? vk::ImageLayout::eGeneral
+                                                     : vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = readback_image,
+                .subresourceRange = range,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::PipelineStageFlagBits::eTransfer,
+                                   vk::DependencyFlagBits::eByRegion, {}, {}, readback_pre);
 
-    const vk::ImageLayout old_layout =
-        recreate ? vk::ImageLayout::eUndefined : vk::ImageLayout::eGeneral;
-    scheduler.Record([this, image = texture.image, width, height, old_layout](vk::CommandBuffer cmdbuf) {
-        const vk::ImageSubresourceRange range = {
-            .aspectMask = vk::ImageAspectFlagBits::eColor,
-            .baseMipLevel = 0,
-            .levelCount = 1,
-            .baseArrayLayer = 0,
-            .layerCount = 1,
-        };
-        const vk::ImageMemoryBarrier pre_barrier = {
-            .srcAccessMask = vk::AccessFlagBits::eNone,
-            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-            .oldLayout = old_layout,
-            .newLayout = vk::ImageLayout::eTransferDstOptimal,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = range,
-        };
-        const vk::ImageMemoryBarrier post_barrier = {
-            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-            .dstAccessMask = vk::AccessFlagBits::eShaderRead,
-            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
-            .newLayout = vk::ImageLayout::eGeneral,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = range,
-        };
-        const vk::BufferImageCopy copy = {
-            .bufferOffset = 0,
-            .bufferRowLength = 0,
-            .bufferImageHeight = 0,
-            .imageSubresource =
-                {
+            const std::array<vk::Offset3D, 2> src_offsets = {
+                vk::Offset3D{0, 0, 0},
+                vk::Offset3D{static_cast<s32>(src_w), static_cast<s32>(src_h), 1},
+            };
+            const std::array<vk::Offset3D, 2> dst_offsets = {
+                vk::Offset3D{0, 0, 0},
+                vk::Offset3D{static_cast<s32>(width), static_cast<s32>(height), 1},
+            };
+            const vk::ImageBlit blit_area = {
+                .srcSubresource{
                     .aspectMask = vk::ImageAspectFlagBits::eColor,
                     .mipLevel = 0,
                     .baseArrayLayer = 0,
                     .layerCount = 1,
                 },
-            .imageOffset = {0, 0, 0},
-            .imageExtent = {width, height, 1},
-        };
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-                               vk::PipelineStageFlagBits::eTransfer,
-                               vk::DependencyFlagBits::eByRegion, {}, {}, pre_barrier);
-        cmdbuf.copyBufferToImage(ai_staging_buffer, image,
-                                 vk::ImageLayout::eTransferDstOptimal, copy);
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-                               vk::PipelineStageFlagBits::eAllCommands,
-                               vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
-    });
-    scheduler.Finish();
+                .srcOffsets = src_offsets,
+                .dstSubresource{
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .mipLevel = 0,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+                .dstOffsets = dst_offsets,
+            };
+            cmdbuf.blitImage(image, vk::ImageLayout::eTransferSrcOptimal, readback_image,
+                             vk::ImageLayout::eTransferDstOptimal, blit_area, vk::Filter::eLinear);
+
+            const vk::ImageMemoryBarrier readback_copy_pre{
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = readback_image,
+                .subresourceRange = range,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                   vk::PipelineStageFlagBits::eTransfer,
+                                   vk::DependencyFlagBits::eByRegion, {}, {}, readback_copy_pre);
+
+            const vk::BufferImageCopy copy = {
+                .bufferOffset = 0,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource =
+                    {
+                        .aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .mipLevel = 0,
+                        .baseArrayLayer = 0,
+                        .layerCount = 1,
+                    },
+                .imageOffset = {0, 0, 0},
+                .imageExtent = {width, height, 1},
+            };
+            cmdbuf.copyImageToBuffer(readback_image, vk::ImageLayout::eTransferSrcOptimal,
+                                     staging, copy);
+
+            const vk::ImageMemoryBarrier readback_post{
+                .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+                .dstAccessMask = vk::AccessFlagBits::eNone,
+                .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = readback_image,
+                .subresourceRange = range,
+            };
+            const vk::ImageMemoryBarrier src_post{
+                .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+                .dstAccessMask = vk::AccessFlagBits::eMemoryWrite,
+                .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = range,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                   vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::DependencyFlagBits::eByRegion, {}, {},
+                                   std::array{readback_post, src_post});
+        });
+        ai_readback_layout_general = true;
+    } else {
+        scheduler.Record([this, image = info.source_image, src_w, src_h, staging = slot.buffer](
+                             vk::CommandBuffer cmdbuf) {
+            const vk::ImageSubresourceRange range = {
+                .aspectMask = vk::ImageAspectFlagBits::eColor,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            };
+            const vk::ImageMemoryBarrier pre_barrier = {
+                .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = range,
+            };
+            const vk::ImageMemoryBarrier post_barrier = {
+                .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+                .dstAccessMask = vk::AccessFlagBits::eMemoryWrite,
+                .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = range,
+            };
+            const vk::BufferImageCopy copy = {
+                .bufferOffset = 0,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource =
+                    {
+                        .aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .mipLevel = 0,
+                        .baseArrayLayer = 0,
+                        .layerCount = 1,
+                    },
+                .imageOffset = {0, 0, 0},
+                .imageExtent = {src_w, src_h, 1},
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::PipelineStageFlagBits::eTransfer,
+                                   vk::DependencyFlagBits::eByRegion, {}, {}, pre_barrier);
+            cmdbuf.copyImageToBuffer(image, vk::ImageLayout::eTransferSrcOptimal, staging, copy);
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                   vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
+        });
+    }
+
+    const u64 tick = scheduler.CurrentTick();
+    scheduler.Flush();
+    ai_readback.active = true;
+    ai_readback.screen_id = screen_id;
+    ai_readback.slot = *slot_index;
+    ai_readback.width = width;
+    ai_readback.height = height;
+    ai_readback.src_width = src_w;
+    ai_readback.src_height = src_h;
+    ai_readback.source_format = info.source_format;
+    ai_readback.raw_size = raw_size;
+    ai_readback.gpu_downsampled = can_gpu_downsample;
+    ai_readback.tick = tick;
+    return true;
+}
+
+bool RendererVulkan::FinishAiReadback(u32& screen_id, std::vector<u8>& rgba, u32& width,
+                                      u32& height) {
+    if (!ai_readback.active) {
+        return false;
+    }
+    auto* semaphore = scheduler.GetMasterSemaphore();
+    semaphore->Refresh();
+    if (!semaphore->IsFree(ai_readback.tick)) {
+        return false;
+    }
+
+    auto& slot = ai_staging_slots[ai_readback.slot];
+    const auto* raw = static_cast<const u8*>(slot.mapped);
+    const u32 out_width = ai_readback.width;
+    const u32 out_height = ai_readback.height;
+    const bool gpu_downsampled = ai_readback.gpu_downsampled;
+    const vk::Format source_format = ai_readback.source_format;
+    const u32 src_width = ai_readback.src_width;
+    const u32 src_height = ai_readback.src_height;
+    const std::size_t raw_size = ai_readback.raw_size;
+    const u32 out_screen = ai_readback.screen_id;
+
+    if (raw) {
+        vmaInvalidateAllocation(instance.GetAllocator(), slot.allocation, 0, raw_size);
+        if (gpu_downsampled) {
+            rgba.assign(raw, raw + out_width * out_height * 4);
+            for (std::size_t i = 3; i < rgba.size(); i += 4) {
+                rgba[i] = 255;
+            }
+        } else {
+            rgba = DownsampleScreenRGBA(raw, src_width, src_height, source_format, out_width,
+                                        out_height);
+        }
+    }
+    slot.in_use = false;
+    slot.tick = 0;
+    ai_readback.active = false;
+
+    if (!raw) {
+        return false;
+    }
+
+    screen_id = out_screen;
+    width = out_width;
+    height = out_height;
+    if (src_width != 240 &&
+        (ai_last_source_width != src_width || ai_last_source_height != src_height)) {
+        ai_last_source_width = src_width;
+        ai_last_source_height = src_height;
+        LOG_INFO(Render_Vulkan,
+                 "SwinIR sampled {}x{} framebuffer to 240x{} for model input ({} downsample)",
+                 src_width, src_height, out_height,
+                 gpu_downsampled ? "GPU" : "CPU");
+    }
+    return true;
+}
+
+bool RendererVulkan::EnsureAiTexture(TextureInfo& texture, u32 width, u32 height,
+                                     vk::ImageUsageFlags usage) {
+    if (texture.image && texture.width == width && texture.height == height) {
+        return true;
+    }
+    const vk::Device device = instance.GetDevice();
+    if (texture.image) {
+        // The texture may still be referenced by queued present/blit commands.
+        scheduler.Finish();
+    }
+    if (texture.image_view) {
+        device.destroyImageView(texture.image_view);
+        texture.image_view = nullptr;
+    }
+    if (texture.image) {
+        vmaDestroyImage(instance.GetAllocator(), texture.image, texture.allocation);
+        texture.image = nullptr;
+        texture.allocation = VK_NULL_HANDLE;
+    }
+
+    constexpr vk::Format format = vk::Format::eR8G8B8A8Unorm;
+    const vk::ImageCreateInfo image_info = {
+        .imageType = vk::ImageType::e2D,
+        .format = format,
+        .extent = {width, height, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = vk::SampleCountFlagBits::e1,
+        .usage = usage,
+    };
+    const VmaAllocationCreateInfo alloc_info = {
+        .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        .requiredFlags = 0,
+        .preferredFlags = 0,
+        .pool = VK_NULL_HANDLE,
+        .pUserData = nullptr,
+    };
+    VkImage unsafe_image{};
+    VmaAllocation allocation{};
+    VkImageCreateInfo unsafe_info = static_cast<VkImageCreateInfo>(image_info);
+    if (vmaCreateImage(instance.GetAllocator(), &unsafe_info, &alloc_info, &unsafe_image,
+                       &allocation, nullptr) != VK_SUCCESS) {
+        LOG_ERROR(Render_Vulkan, "Failed to allocate SwinIR texture ({}x{})", width, height);
+        return false;
+    }
+    texture.image = vk::Image{unsafe_image};
+    texture.allocation = allocation;
+    texture.width = width;
+    texture.height = height;
+    const vk::ImageViewCreateInfo view_info = {
+        .image = texture.image,
+        .viewType = vk::ImageViewType::e2D,
+        .format = format,
+        .subresourceRange{
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        },
+    };
+    texture.image_view = device.createImageView(view_info);
+    return true;
+}
+
+bool RendererVulkan::UploadAiTexture(u32 screen_id, const u8* data, u32 width, u32 height,
+                                     u32 out_width, u32 out_height) {
+    if (screen_id >= ai_textures.size() || !data || width == 0 || height == 0 || out_width == 0 ||
+        out_height == 0) {
+        return false;
+    }
+    const bool scale_needed = out_width != width || out_height != height;
+    const std::size_t size = static_cast<std::size_t>(width) * height * 4;
+
+    TextureInfo& texture = ai_textures[screen_id];
+    const bool recreate =
+        !texture.image || texture.width != out_width || texture.height != out_height;
+    if (!EnsureAiTexture(texture, out_width, out_height,
+                         vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst)) {
+        return false;
+    }
+
+    bool upload_recreate = false;
+    if (scale_needed) {
+        upload_recreate = !ai_upload_texture.image || ai_upload_texture.width != width ||
+                          ai_upload_texture.height != height;
+        if (!EnsureAiTexture(ai_upload_texture, width, height,
+                             vk::ImageUsageFlagBits::eTransferDst |
+                                 vk::ImageUsageFlagBits::eTransferSrc)) {
+            return false;
+        }
+    }
+
+    const auto slot_index = AcquireAiStagingSlot(size);
+    if (!slot_index) {
+        return false;
+    }
+    auto& slot = ai_staging_slots[*slot_index];
+    std::memcpy(slot.mapped, data, size);
+    vmaFlushAllocation(instance.GetAllocator(), slot.allocation, 0, size);
+
+    const vk::ImageLayout old_layout =
+        recreate ? vk::ImageLayout::eUndefined : vk::ImageLayout::eGeneral;
+    if (!scale_needed) {
+        scheduler.Record([this, image = texture.image, width, height, old_layout,
+                          staging = slot.buffer](vk::CommandBuffer cmdbuf) {
+            const vk::ImageSubresourceRange range = {
+                .aspectMask = vk::ImageAspectFlagBits::eColor,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            };
+            const vk::ImageMemoryBarrier pre_barrier = {
+                .srcAccessMask = vk::AccessFlagBits::eNone,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .oldLayout = old_layout,
+                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = range,
+            };
+            const vk::ImageMemoryBarrier post_barrier = {
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = range,
+            };
+            const vk::BufferImageCopy copy = {
+                .bufferOffset = 0,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource =
+                    {
+                        .aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .mipLevel = 0,
+                        .baseArrayLayer = 0,
+                        .layerCount = 1,
+                    },
+                .imageOffset = {0, 0, 0},
+                .imageExtent = {width, height, 1},
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::PipelineStageFlagBits::eTransfer,
+                                   vk::DependencyFlagBits::eByRegion, {}, {}, pre_barrier);
+            cmdbuf.copyBufferToImage(staging, image, vk::ImageLayout::eTransferDstOptimal, copy);
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                   vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
+        });
+    } else {
+        const vk::ImageLayout upload_old_layout =
+            upload_recreate ? vk::ImageLayout::eUndefined : vk::ImageLayout::eGeneral;
+        scheduler.Record([this, upload_image = ai_upload_texture.image, target_image = texture.image,
+                          width, height, out_width, out_height, old_layout,
+                          upload_old_layout, staging = slot.buffer](vk::CommandBuffer cmdbuf) {
+            const vk::ImageSubresourceRange range = {
+                .aspectMask = vk::ImageAspectFlagBits::eColor,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            };
+            const vk::ImageMemoryBarrier upload_pre = {
+                .srcAccessMask = vk::AccessFlagBits::eNone,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .oldLayout = upload_old_layout,
+                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = upload_image,
+                .subresourceRange = range,
+            };
+            const vk::ImageMemoryBarrier target_pre = {
+                .srcAccessMask = vk::AccessFlagBits::eNone,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .oldLayout = old_layout,
+                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = target_image,
+                .subresourceRange = range,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::PipelineStageFlagBits::eTransfer,
+                                   vk::DependencyFlagBits::eByRegion, {}, {},
+                                   std::array{upload_pre, target_pre});
+
+            const vk::BufferImageCopy copy = {
+                .bufferOffset = 0,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource =
+                    {
+                        .aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .mipLevel = 0,
+                        .baseArrayLayer = 0,
+                        .layerCount = 1,
+                    },
+                .imageOffset = {0, 0, 0},
+                .imageExtent = {width, height, 1},
+            };
+            cmdbuf.copyBufferToImage(staging, upload_image, vk::ImageLayout::eTransferDstOptimal,
+                                     copy);
+
+            const vk::ImageMemoryBarrier upload_source = {
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = upload_image,
+                .subresourceRange = range,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                   vk::PipelineStageFlagBits::eTransfer,
+                                   vk::DependencyFlagBits::eByRegion, {}, {}, upload_source);
+
+            const std::array<vk::Offset3D, 2> src_offsets = {
+                vk::Offset3D{0, 0, 0},
+                vk::Offset3D{static_cast<s32>(width), static_cast<s32>(height), 1},
+            };
+            const std::array<vk::Offset3D, 2> dst_offsets = {
+                vk::Offset3D{0, 0, 0},
+                vk::Offset3D{static_cast<s32>(out_width), static_cast<s32>(out_height), 1},
+            };
+            const vk::ImageBlit blit_area = {
+                .srcSubresource{
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .mipLevel = 0,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+                .srcOffsets = src_offsets,
+                .dstSubresource{
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .mipLevel = 0,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+                .dstOffsets = dst_offsets,
+            };
+            cmdbuf.blitImage(upload_image, vk::ImageLayout::eTransferSrcOptimal, target_image,
+                             vk::ImageLayout::eTransferDstOptimal, blit_area,
+                             vk::Filter::eLinear);
+
+            const vk::ImageMemoryBarrier upload_post = {
+                .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+                .dstAccessMask = vk::AccessFlagBits::eNone,
+                .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = upload_image,
+                .subresourceRange = range,
+            };
+            const vk::ImageMemoryBarrier target_post = {
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = target_image,
+                .subresourceRange = range,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                   vk::PipelineStageFlagBits::eAllCommands,
+                                   vk::DependencyFlagBits::eByRegion, {}, {},
+                                   std::array{upload_post, target_post});
+        });
+    }
+
+    const u64 tick = scheduler.CurrentTick();
+    scheduler.Flush();
+    slot.tick = tick;
     return true;
 }
 
@@ -662,6 +1116,12 @@ void RendererVulkan::ApplySwinIR() {
         ai_unavailable_logged = false;
         ai_timeout_logged = false;
         ai_has_texture.fill(false);
+        if (ai_readback.active) {
+            auto& slot = ai_staging_slots[ai_readback.slot];
+            // Let the GPU finish the pending copy before this slot can be reused.
+            slot.tick = ai_readback.tick;
+            ai_readback.active = false;
+        }
         return;
     }
     auto& upscaler = VideoCore::SwinIRUpscaler::Instance();
@@ -697,17 +1157,11 @@ void RendererVulkan::ApplySwinIR() {
         }
         const u32 ai_scale =
             Settings::GetSwinIRScale(Settings::values.texture_filter.GetValue());
-        bool uploaded = false;
-        if (ai_scale == 2) {
-            uploaded = UploadAiTexture(ai_output.tag, ai_output.rgba->data(), ai_output.width,
-                                       ai_output.height);
-        } else {
-            const u32 out_width = ai_output.width * ai_scale / 2;
-            const u32 out_height = ai_output.height * ai_scale / 2;
-            const std::vector<u8> scaled =
-                ScaleRGBA(*ai_output.rgba, ai_output.width, ai_output.height, out_width, out_height);
-            uploaded = UploadAiTexture(ai_output.tag, scaled.data(), out_width, out_height);
-        }
+        const u32 out_width = ai_output.width * ai_scale / 2;
+        const u32 out_height = ai_output.height * ai_scale / 2;
+        const bool uploaded =
+            UploadAiTexture(ai_output.tag, ai_output.rgba->data(), ai_output.width,
+                            ai_output.height, out_width, out_height);
         if (uploaded) {
             ai_has_texture[ai_output.tag] = true;
             ai_last_output[ai_output.tag] = std::chrono::steady_clock::now();
@@ -715,23 +1169,32 @@ void RendererVulkan::ApplySwinIR() {
         }
     }
 
+    // Complete a previously recorded async readback without blocking the render thread.
+    if (ai_readback.active) {
+        u32 finished_screen = 0;
+        std::vector<u8> finished_rgba;
+        u32 finished_width = 0;
+        u32 finished_height = 0;
+        if (FinishAiReadback(finished_screen, finished_rgba, finished_width, finished_height)) {
+            if (screen_eligible(finished_screen) && !upscaler.IsBusy() && upscaler.IsReady()) {
+                upscaler.SubmitFrame(finished_screen, finished_rgba.data(), finished_width,
+                                     finished_height);
+            }
+        }
+    }
+
     // Submit at most one new frame per render pass, and only when the worker
-    // is idle. The emulation/render thread never waits for inference.
-    if (!upscaler.IsBusy() && upscaler.IsReady()) {
+    // is idle. Readback itself is also pipelined over several GPU frames.
+    if (!ai_readback.active && !upscaler.IsBusy() && upscaler.IsReady()) {
         for (u32 attempt = 0; attempt < screen_infos.size(); ++attempt) {
             const u32 screen_id = ai_next_screen;
             ai_next_screen = (ai_next_screen + 1) % static_cast<u32>(screen_infos.size());
             if (!screen_eligible(screen_id)) {
                 continue;
             }
-            const ScreenInfo& info = screen_infos[screen_id];
-            std::vector<u8> rgba;
-            u32 width = 0;
-            u32 height = 0;
-            if (!ReadScreenRGBA(info, rgba, width, height)) {
+            if (!StartAiReadback(screen_id, screen_infos[screen_id])) {
                 continue;
             }
-            upscaler.SubmitFrame(screen_id, rgba.data(), width, height);
             break;
         }
     }
@@ -2086,6 +2549,10 @@ bool RendererVulkan::TryRenderScreenshotWithHostMemory() {
     device.destroyImageView(frame.image_view);
 
     return true;
+}
+
+void RendererVulkan::SavePipelineCache() {
+    rasterizer.SavePipelineCache();
 }
 
 void RendererVulkan::NotifySurfaceChanged(bool is_second_window) {

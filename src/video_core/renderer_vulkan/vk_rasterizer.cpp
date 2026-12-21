@@ -143,6 +143,10 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
 
 RasterizerVulkan::~RasterizerVulkan() = default;
 
+void RasterizerVulkan::SavePipelineCache() {
+    pipeline_cache.RequestSaveDriverPipelineCache();
+}
+
 void RasterizerVulkan::TickFrame() {
     scheduler.WaitWorker();
     res_cache.TickFrame();
@@ -620,7 +624,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     UploadUniforms(accelerate);
 
     // Begin rendering
-    renderpass_cache.BeginRendering(framebuffer, draw_rect);
+    renderpass_cache.BeginRendering(framebuffer);
 
     // Draw the vertex batch once for every viewport wrap
     bool succeeded = true;
@@ -665,10 +669,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
     using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
 
     const auto pica_textures = regs.texturing.GetTextures();
-    const bool use_cube_heap =
-        pica_textures[0].enabled && pica_textures[0].config.type == TextureType::ShadowCube;
-    const auto texture_set = pipeline_cache.Acquire(use_cube_heap ? DescriptorHeapType::Texture
-                                                                  : DescriptorHeapType::Texture);
+    const auto texture_set = pipeline_cache.Acquire(DescriptorHeapType::Texture);
 
     for (u32 texture_index = 0; texture_index < pica_textures.size(); ++texture_index) {
         const auto& texture = pica_textures[texture_index];

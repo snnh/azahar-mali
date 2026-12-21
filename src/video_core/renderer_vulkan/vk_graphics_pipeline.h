@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <mutex>
+
 #include "common/hash.h"
 #include "common/thread_worker.h"
 #include "video_core/pica/regs_pipeline.h"
@@ -331,7 +333,7 @@ public:
     explicit GraphicsPipeline(const Instance& instance, RenderManager& renderpass_cache,
                               const PipelineInfo& info, vk::PipelineCache pipeline_cache,
                               vk::PipelineLayout layout, std::array<Shader*, 3> stages,
-                              Common::ThreadWorker* worker);
+                              Common::ThreadWorker* worker, std::mutex* pipeline_cache_mutex);
     ~GraphicsPipeline();
 
     bool TryBuild(bool wait_built);
@@ -346,6 +348,7 @@ private:
     const Instance& instance;
     RenderManager& renderpass_cache;
     Common::ThreadWorker* worker;
+    std::mutex* pipeline_cache_mutex;
 
     vk::UniquePipeline pipeline;
     vk::PipelineLayout pipeline_layout;

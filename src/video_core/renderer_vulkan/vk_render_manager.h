@@ -28,10 +28,11 @@ struct RenderPass {
     u32 do_clear;
 
     bool operator==(const RenderPass& other) const noexcept {
-        return std::tie(framebuffer, render_pass, render_area, do_clear) ==
-                   std::tie(other.framebuffer, other.render_pass, other.render_area,
-                            other.do_clear) &&
-               std::memcmp(&clears, &other.clears, sizeof(clears)) == 0;
+        return std::tie(framebuffer, render_pass, do_clear) ==
+                   std::tie(other.framebuffer, other.render_pass, other.do_clear) &&
+               std::memcmp(&clears, &other.clears, sizeof(clears)) == 0 &&
+               render_area.offset == other.render_area.offset &&
+               render_area.extent == other.render_area.extent;
     }
 };
 
@@ -46,7 +47,9 @@ public:
     ~RenderManager();
 
     /// Begins a new renderpass with the provided framebuffer as render target.
-    void BeginRendering(const Framebuffer* framebuffer, Common::Rectangle<u32> draw_rect);
+    /// The render area covers the full framebuffer; drawing ranges are restricted via dynamic
+    /// scissor so Mali TBDR passes are not split when the draw rectangle changes.
+    void BeginRendering(const Framebuffer* framebuffer);
 
     /// Begins a new renderpass with the provided render state.
     void BeginRendering(const RenderPass& new_pass);
@@ -57,6 +60,13 @@ public:
     /// Returns the renderpass associated with the color-depth format pair
     vk::RenderPass GetRenderpass(VideoCore::PixelFormat color, VideoCore::PixelFormat depth,
                                  bool is_clear, u8 sample_count = 1);
+
+    /// Returns/creates a renderpass with an explicit attachment load operation. Load/store
+    /// operations are not part of renderpass compatibility, so pipelines built for the Load
+    /// variant remain valid.
+    vk::RenderPass GetRenderpassWithLoadOp(VideoCore::PixelFormat color,
+                                           VideoCore::PixelFormat depth,
+                                           vk::AttachmentLoadOp load_op, u8 sample_count = 1);
 
 private:
     /// Creates a renderpass configured appropriately and stores it in cached_renderpasses
@@ -72,7 +82,7 @@ private:
     const Instance& instance;
     Scheduler& scheduler;
     vk::UniqueRenderPass cached_renderpasses[NumColorFormats + 1][NumDepthFormats + 1]
-                                            [std::bit_width(MaxSamples)][2];
+                                            [std::bit_width(MaxSamples)][3];
     std::mutex cache_mutex;
     std::array<vk::Image, 4> images;
     std::array<vk::ImageAspectFlags, 4> aspects;

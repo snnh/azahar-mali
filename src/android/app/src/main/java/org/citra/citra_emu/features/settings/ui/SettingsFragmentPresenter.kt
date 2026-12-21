@@ -906,6 +906,9 @@ class SettingsFragmentPresenter(
 
     private fun addGraphicsSettings(sl: ArrayList<SettingsItem>) {
         setSectionTitle(R.string.preferences_graphics)
+        val isVulkanSelected = editingSettings.get(IntSetting.GRAPHICS_API) == 2
+        val upscalingMode = editingSettings.get(IntSetting.UPSCALING_MODE)
+        val fsrUpscalingSelected = isVulkanSelected && upscalingMode == 1
         sl.apply {
             add(HeaderSetting(R.string.renderer))
             add(
@@ -1035,7 +1038,8 @@ class SettingsFragmentPresenter(
                     R.array.upscalingModeNames,
                     R.array.upscalingModeValues,
                     IntSetting.UPSCALING_MODE.key,
-                    IntSetting.UPSCALING_MODE.defaultValue
+                    IntSetting.UPSCALING_MODE.defaultValue,
+                    isEnabled = isVulkanSelected
                 )
             )
             add(
@@ -1048,7 +1052,8 @@ class SettingsFragmentPresenter(
                     100,
                     "%",
                     IntSetting.UPSCALING_STRENGTH.key,
-                    IntSetting.UPSCALING_STRENGTH.defaultValue.toFloat()
+                    IntSetting.UPSCALING_STRENGTH.defaultValue.toFloat(),
+                    isEnabled = fsrUpscalingSelected
                 )
             )
             add(
@@ -1060,7 +1065,8 @@ class SettingsFragmentPresenter(
                     R.array.upscalingScreenNames,
                     R.array.upscalingScreenValues,
                     IntSetting.UPSCALING_SCREEN.key,
-                    IntSetting.UPSCALING_SCREEN.defaultValue
+                    IntSetting.UPSCALING_SCREEN.defaultValue,
+                    isEnabled = fsrUpscalingSelected
                 )
             )
             add(

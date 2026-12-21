@@ -5,6 +5,7 @@
 #pragma once
 
 #include <chrono>
+#include <optional>
 
 #include "common/common_types.h"
 #include "common/math_util.h"
@@ -89,6 +90,7 @@ public:
     }
 
     void NotifySurfaceChanged(bool second) override;
+    void SavePipelineCache() override;
 
     void SwapBuffers() override;
     void TryPresent(int timeout_ms, bool is_secondary) override {}
@@ -128,9 +130,38 @@ private:
                             bool right_eye);
     void FillScreen(Common::Vec3<u8> color, const TextureInfo& texture);
 
-    bool EnsureAiStagingBuffer(std::size_t size);
-    bool ReadScreenRGBA(const ScreenInfo& info, std::vector<u8>& rgba, u32& width, u32& height);
-    bool UploadAiTexture(u32 screen_id, const u8* data, u32 width, u32 height);
+    static constexpr std::size_t AI_STAGING_SLOTS = 4;
+    struct AiStagingSlot {
+        vk::Buffer buffer{};
+        VmaAllocation allocation = VK_NULL_HANDLE;
+        void* mapped = nullptr;
+        std::size_t size = 0;
+        u64 tick = 0;
+        bool in_use = false;
+    };
+    struct AiReadbackState {
+        bool active = false;
+        u32 screen_id = 0;
+        std::size_t slot = 0;
+        u32 width = 0;
+        u32 height = 0;
+        u32 src_width = 0;
+        u32 src_height = 0;
+        vk::Format source_format = vk::Format::eUndefined;
+        std::size_t raw_size = 0;
+        bool gpu_downsampled = false;
+        u64 tick = 0;
+    };
+
+    bool EnsureAiStagingSlot(std::size_t index, std::size_t size);
+    std::optional<std::size_t> AcquireAiStagingSlot(std::size_t size);
+    void RefreshAiStagingSlots();
+    bool EnsureAiReadbackImage(u32 width, u32 height);
+    bool StartAiReadback(u32 screen_id, const ScreenInfo& info);
+    bool FinishAiReadback(u32& screen_id, std::vector<u8>& rgba, u32& width, u32& height);
+    bool EnsureAiTexture(TextureInfo& texture, u32 width, u32 height, vk::ImageUsageFlags usage);
+    bool UploadAiTexture(u32 screen_id, const u8* data, u32 width, u32 height, u32 out_width,
+                         u32 out_height);
     void ApplySwinIR();
     bool ShouldUpscaleScreen(u32 screen_id) const;
 
@@ -167,10 +198,14 @@ private:
     vk::Pipeline cursor_pipeline{};
     vk::UniquePipelineLayout cursor_pipeline_layout{};
 
-    vk::Buffer ai_staging_buffer{};
-    VmaAllocation ai_staging_allocation = VK_NULL_HANDLE;
-    void* ai_staging_mapped = nullptr;
-    std::size_t ai_staging_size = 0;
+    std::array<AiStagingSlot, AI_STAGING_SLOTS> ai_staging_slots{};
+    AiReadbackState ai_readback{};
+    vk::Image ai_readback_image{};
+    VmaAllocation ai_readback_allocation = VK_NULL_HANDLE;
+    u32 ai_readback_width = 0;
+    u32 ai_readback_height = 0;
+    bool ai_readback_layout_general = false;
+    TextureInfo ai_upload_texture{};
     std::array<TextureInfo, 3> ai_textures{};
     std::array<bool, 3> ai_has_texture{};
     std::array<std::chrono::steady_clock::time_point, 3> ai_last_output{};

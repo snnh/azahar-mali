@@ -72,7 +72,7 @@ private:
                     vk::DescriptorSet descriptor_set, vk::Framebuffer framebuffer,
                     vk::RenderPass renderpass, Common::Rectangle<u32> draw_rect,
                     Common::Rectangle<u32> tex_rect, const VideoCore::Extent& tex_extent,
-                    float res_scale);
+                    const VideoCore::Extent& framebuffer_extent, float res_scale);
 
     struct Anime4KImages;
 

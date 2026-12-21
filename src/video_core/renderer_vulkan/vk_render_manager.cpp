@@ -23,16 +23,12 @@ RenderManager::RenderManager(const Instance& instance, Scheduler& scheduler)
 
 RenderManager::~RenderManager() = default;
 
-void RenderManager::BeginRendering(const Framebuffer* framebuffer,
-                                   Common::Rectangle<u32> draw_rect) {
+void RenderManager::BeginRendering(const Framebuffer* framebuffer) {
     const vk::Rect2D render_area = {
-        .offset{
-            .x = static_cast<s32>(draw_rect.left),
-            .y = static_cast<s32>(draw_rect.bottom),
-        },
+        .offset{0, 0},
         .extent{
-            .width = draw_rect.GetWidth(),
-            .height = draw_rect.GetHeight(),
+            .width = framebuffer->GetWidth(),
+            .height = framebuffer->GetHeight(),
         },
     };
     const RenderPass new_pass = {
@@ -144,6 +140,16 @@ void RenderManager::EndRendering() {
 vk::RenderPass RenderManager::GetRenderpass(VideoCore::PixelFormat color,
                                             VideoCore::PixelFormat depth, bool is_clear,
                                             u8 sample_count) {
+    return GetRenderpassWithLoadOp(color, depth,
+                                   is_clear ? vk::AttachmentLoadOp::eClear
+                                            : vk::AttachmentLoadOp::eLoad,
+                                   sample_count);
+}
+
+vk::RenderPass RenderManager::GetRenderpassWithLoadOp(VideoCore::PixelFormat color,
+                                                      VideoCore::PixelFormat depth,
+                                                      vk::AttachmentLoadOp load_op,
+                                                      u8 sample_count) {
     std::scoped_lock lock{cache_mutex};
 
     const u32 color_index =
@@ -160,15 +166,16 @@ vk::RenderPass RenderManager::GetRenderpass(VideoCore::PixelFormat color,
                "Invalid sample count {}", static_cast<u32>(sample_count));
 
     const u32 samples_index = static_cast<u32>(std::bit_width(sample_count) - 1);
+    const u32 load_index =
+        load_op == vk::AttachmentLoadOp::eClear
+            ? 1
+            : (load_op == vk::AttachmentLoadOp::eDontCare ? 2 : 0);
 
     vk::UniqueRenderPass& renderpass =
-        cached_renderpasses[color_index][depth_index][samples_index][is_clear];
+        cached_renderpasses[color_index][depth_index][samples_index][load_index];
     if (!renderpass) {
         const vk::Format color_format = instance.GetTraits(color).native;
         const vk::Format depth_format = instance.GetTraits(depth).native;
-        const vk::AttachmentLoadOp load_op =
-            is_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
-
         renderpass = (sample_count > 1)
                          ? CreateRenderPassMSAA(color_format, depth_format, load_op,
                                                 static_cast<vk::SampleCountFlagBits>(sample_count))
@@ -261,11 +268,16 @@ vk::UniqueRenderPass RenderManager::CreateRenderPassMSAA(
     bool use_depth = false;
     vk::AttachmentReference2 depth_attachment_ref{};
 
+    // The 1x attachments only receive the end-of-pass resolve; they are not read by the subpass.
+    // DontCare avoids loading full-screen 1x color/depth into tile memory on TBDR GPUs.
+    const vk::AttachmentLoadOp resolve_load_op =
+        (sample_count > vk::SampleCountFlagBits::e1) ? vk::AttachmentLoadOp::eDontCare : load_op;
+
     if (color != vk::Format::eUndefined) {
         attachments.emplace_back(vk::AttachmentDescription2{
             .format = color,
             .samples = vk::SampleCountFlagBits::e1,
-            .loadOp = load_op,
+            .loadOp = resolve_load_op,
             .storeOp = vk::AttachmentStoreOp::eStore,
             .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
             .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
@@ -286,9 +298,9 @@ vk::UniqueRenderPass RenderManager::CreateRenderPassMSAA(
         attachments.emplace_back(vk::AttachmentDescription2{
             .format = depth,
             .samples = vk::SampleCountFlagBits::e1,
-            .loadOp = load_op,
+            .loadOp = resolve_load_op,
             .storeOp = vk::AttachmentStoreOp::eStore,
-            .stencilLoadOp = load_op,
+            .stencilLoadOp = resolve_load_op,
             .stencilStoreOp = vk::AttachmentStoreOp::eStore,
             .initialLayout = vk::ImageLayout::eGeneral,
             .finalLayout = vk::ImageLayout::eGeneral,

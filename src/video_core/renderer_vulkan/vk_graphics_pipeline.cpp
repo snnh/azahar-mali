@@ -152,9 +152,10 @@ Shader::~Shader() {
 GraphicsPipeline::GraphicsPipeline(const Instance& instance_, RenderManager& renderpass_cache_,
                                    const PipelineInfo& info_, vk::PipelineCache pipeline_cache_,
                                    vk::PipelineLayout layout_, std::array<Shader*, 3> stages_,
-                                   Common::ThreadWorker* worker_)
+                                   Common::ThreadWorker* worker_, std::mutex* pipeline_cache_mutex_)
     : instance{instance_}, renderpass_cache{renderpass_cache_}, worker{worker_},
-      pipeline_layout{layout_}, pipeline_cache{pipeline_cache_}, info{info_}, stages{stages_} {}
+      pipeline_cache_mutex{pipeline_cache_mutex_}, pipeline_layout{layout_},
+      pipeline_cache{pipeline_cache_}, info{info_}, stages{stages_} {}
 
 GraphicsPipeline::~GraphicsPipeline() = default;
 
@@ -353,7 +354,13 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
         pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;
     }
 
-    auto result = instance.GetDevice().createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+    vk::ResultValue<vk::UniquePipeline> result = [&] {
+        if (pipeline_cache_mutex) {
+            std::scoped_lock lock{*pipeline_cache_mutex};
+            return instance.GetDevice().createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+        }
+        return instance.GetDevice().createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+    }();
     if (result.result == vk::Result::eSuccess) {
         pipeline = std::move(result.value);
     } else if (result.result == vk::Result::eErrorPipelineCompileRequiredEXT) {
