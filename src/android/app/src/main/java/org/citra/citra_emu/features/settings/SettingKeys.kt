@@ -51,6 +51,9 @@ object SettingKeys {
     external fun frame_limit(): String
     external fun turbo_limit(): String
     external fun texture_filter(): String
+    external fun upscaling_mode(): String
+    external fun upscaling_strength(): String
+    external fun upscaling_screen(): String
     external fun texture_sampling(): String
     external fun delay_game_render_thread_us(): String
     external fun simulate_3ds_gpu_timings(): String

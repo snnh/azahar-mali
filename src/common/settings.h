@@ -149,6 +149,38 @@ enum class TextureFilter : u32 {
     ScaleForce = 3,
     xBRZ = 4,
     MMPX = 5,
+    SwinIR2x = 6,
+    SwinIR4x = 7,
+    SwinIR6x = 8,
+};
+
+inline bool IsSwinIRTextureFilter(TextureFilter filter) {
+    return filter == TextureFilter::SwinIR2x || filter == TextureFilter::SwinIR4x ||
+           filter == TextureFilter::SwinIR6x;
+}
+
+inline u32 GetSwinIRScale(TextureFilter filter) {
+    switch (filter) {
+    case TextureFilter::SwinIR2x:
+        return 2;
+    case TextureFilter::SwinIR4x:
+        return 4;
+    case TextureFilter::SwinIR6x:
+        return 6;
+    default:
+        return 2;
+    }
+}
+
+enum class UpscalingMode : u32 {
+    Off = 0,
+    Fsr1Easu = 1,
+};
+
+enum class UpscalingScreen : u32 {
+    Both = 0,
+    TopOnly = 1,
+    BottomOnly = 2,
 };
 
 enum class TextureSampling : u32 {
@@ -590,6 +622,10 @@ struct Values {
     SwitchableSetting<double, true> frame_limit{100, 0, 1000, Keys::frame_limit};
     SwitchableSetting<double, true> turbo_limit{200, 0, 1000, Keys::turbo_limit};
     SwitchableSetting<TextureFilter> texture_filter{TextureFilter::NoFilter, Keys::texture_filter};
+    SwitchableSetting<UpscalingMode> upscaling_mode{UpscalingMode::Off, Keys::upscaling_mode};
+    SwitchableSetting<u32, true> upscaling_strength{100, 0, 100, Keys::upscaling_strength};
+    SwitchableSetting<UpscalingScreen> upscaling_screen{UpscalingScreen::Both,
+                                                         Keys::upscaling_screen};
     SwitchableSetting<TextureSampling> texture_sampling{TextureSampling::GameControlled,
                                                         Keys::texture_sampling};
     SwitchableSetting<u16, true> delay_game_render_thread_us{0, 0, 65000,

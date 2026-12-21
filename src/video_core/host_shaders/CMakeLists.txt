@@ -22,6 +22,7 @@ set(SHADER_FILES
     opengl_present_interlaced.frag
     vulkan_depth_to_buffer.comp
     vulkan_present.frag
+    vulkan_present_fsr.frag
     vulkan_present.vert
     vulkan_present_anaglyph.frag
     vulkan_present_interlaced.frag

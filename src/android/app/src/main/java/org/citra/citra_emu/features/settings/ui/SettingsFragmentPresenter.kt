@@ -1027,6 +1027,43 @@ class SettingsFragmentPresenter(
                 )
             )
             add(
+                SingleChoiceSetting(
+                    editingSettings,
+                    IntSetting.UPSCALING_MODE,
+                    R.string.upscaling_mode_name,
+                    R.string.upscaling_mode_description,
+                    R.array.upscalingModeNames,
+                    R.array.upscalingModeValues,
+                    IntSetting.UPSCALING_MODE.key,
+                    IntSetting.UPSCALING_MODE.defaultValue
+                )
+            )
+            add(
+                SliderSetting(
+                    editingSettings,
+                    IntSetting.UPSCALING_STRENGTH,
+                    R.string.upscaling_strength_name,
+                    R.string.upscaling_strength_description,
+                    0,
+                    100,
+                    "%",
+                    IntSetting.UPSCALING_STRENGTH.key,
+                    IntSetting.UPSCALING_STRENGTH.defaultValue.toFloat()
+                )
+            )
+            add(
+                SingleChoiceSetting(
+                    editingSettings,
+                    IntSetting.UPSCALING_SCREEN,
+                    R.string.upscaling_screen_name,
+                    R.string.upscaling_screen_description,
+                    R.array.upscalingScreenNames,
+                    R.array.upscalingScreenValues,
+                    IntSetting.UPSCALING_SCREEN.key,
+                    IntSetting.UPSCALING_SCREEN.defaultValue
+                )
+            )
+            add(
                 SliderSetting(
                     editingSettings,
                     IntSetting.DELAY_RENDER_THREAD_US,

@@ -92,6 +92,8 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     shader/shader_jit_a64_compiler.h
     shader/shader_jit_x64_compiler.cpp
     shader/shader_jit_x64_compiler.h
+    swinir_upscaler.cpp
+    swinir_upscaler.h
     texture/etc1.cpp
     texture/etc1.h
     texture/texture_decode.cpp
@@ -217,6 +219,13 @@ endif()
 
 add_dependencies(video_core host_shaders)
 target_include_directories(video_core PRIVATE ${HOST_SHADERS_INCLUDE})
+if (ANDROID)
+    target_include_directories(video_core PUBLIC ${CMAKE_SOURCE_DIR}/externals/ncnn/include)
+    add_library(ncnn SHARED IMPORTED)
+    set_target_properties(ncnn PROPERTIES
+        IMPORTED_LOCATION "${CMAKE_SOURCE_DIR}/src/android/app/src/main/jniLibs/${ANDROID_ABI}/libncnn.so")
+    target_link_libraries(video_core PRIVATE ncnn)
+endif()
 
 create_target_directory_groups(video_core)
 

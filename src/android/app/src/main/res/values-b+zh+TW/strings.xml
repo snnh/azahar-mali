@@ -281,7 +281,19 @@
     <string name="use_integer_scaling">整數縮放</string>
     <string name="use_integer_scaling_description">以原始 3DS 螢幕的整數倍率進行縮放。對於包含兩種不同螢幕尺寸的配置，最大螢幕將採整數縮放。</string>
     <string name="texture_filter_name">材質濾鏡</string>
-    <string name="texture_filter_description">透過對材質套用濾鏡來增強應用程式的視覺效果。支援的濾鏡包括 Anime4K Ultrafast、Bicubic、ScaleForce、xBRZ freescale 和 MMPX。</string>
+    <string name="texture_filter_description">透過對材質套用濾鏡來增強應用程式的視覺效果。支援的濾鏡包括 Anime4K Ultrafast、Bicubic、ScaleForce、xBRZ freescale、MMPX 和 SwinIR（IR 2x / 4x / 6x）。SwinIR 在 Vulkan 下使用 Transformer AI 模型進行畫面/材質增強，可與 FSR 1 整屏上採樣組合使用。</string>
+    <string name="texture_filter_swinir2x" translatable="false">SwinIR 2x（IR）</string>
+    <string name="texture_filter_swinir4x" translatable="false">SwinIR 4x（IR）</string>
+    <string name="texture_filter_swinir6x" translatable="false">SwinIR 6x（IR）</string>
+    <string name="upscaling_mode_name">超解析度模式</string>
+    <string name="upscaling_mode_description">在呈現模擬器畫面時對最終影像進行超解析度放大。FSR 1 在 Vulkan 下使用邊緣自適應空間上採樣（EASU）。要使用 Transformer AI 模型，請在「材質濾鏡」中選擇 SwinIR（IR）；它會對高解析度取樣後的 240×400 畫面非同步推論，輸出 480×800 的增強影像，之後可由 FSR 1 上採樣到整屏。</string>
+    <string name="upscaling_strength_name">超分強度</string>
+    <string name="upscaling_strength_description">在標準雙線性過濾（0%）和完整 FSR 1 EASU 超分（100%）之間混合。</string>
+    <string name="upscaling_screen_name">超分螢幕範圍</string>
+    <string name="upscaling_screen_description">選擇需要超分的螢幕；未選中的螢幕保持一般線性呈現。</string>
+    <string name="upscaling_screen_both">雙螢幕</string>
+    <string name="upscaling_screen_top">僅上螢幕</string>
+    <string name="upscaling_screen_bottom">僅下螢幕</string>
     <string name="delay_render_thread">延遲遊戲轉譯執行緒</string>
     <string name="delay_render_thread_description">在遊戲轉譯執行緒向 GPU 提交資料時延遲執行緒。有助於解決（極少數）具有動態幀率應用的效能問題。</string>
     <string name="simulate_3ds_gpu_timings">模擬 3DS GPU 時序</string>

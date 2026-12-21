@@ -666,7 +666,9 @@ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo
     params.levels = max_level + 1;
     params.is_tiled = true;
     params.pixel_format = PixelFormatFromTextureFormat(info.format);
-    params.res_scale = filter != Settings::TextureFilter::NoFilter ? resolution_scale_factor : 1;
+    const bool use_texture_filter = filter != Settings::TextureFilter::NoFilter &&
+                                    !Settings::IsSwinIRTextureFilter(filter);
+    params.res_scale = use_texture_filter ? resolution_scale_factor : 1;
     SurfaceFlagBits initial_flags{};
     if (info.is_shadow_source) {
         initial_flags |= SurfaceFlagBits::ShadowSource;

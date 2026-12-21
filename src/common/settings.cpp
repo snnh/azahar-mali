@@ -55,6 +55,36 @@ std::string_view GetTextureFilterName(TextureFilter filter) {
         return "xBRZ";
     case TextureFilter::MMPX:
         return "MMPX";
+    case TextureFilter::SwinIR2x:
+        return "SwinIR 2x (IR)";
+    case TextureFilter::SwinIR4x:
+        return "SwinIR 4x (IR)";
+    case TextureFilter::SwinIR6x:
+        return "SwinIR 6x (IR)";
+    default:
+        return "Invalid";
+    }
+}
+
+std::string_view GetUpscalingModeName(UpscalingMode mode) {
+    switch (mode) {
+    case UpscalingMode::Off:
+        return "None";
+    case UpscalingMode::Fsr1Easu:
+        return "FSR1 (EASU)";
+    default:
+        return "Invalid";
+    }
+}
+
+std::string_view GetUpscalingScreenName(UpscalingScreen screen) {
+    switch (screen) {
+    case UpscalingScreen::Both:
+        return "Both";
+    case UpscalingScreen::TopOnly:
+        return "TopOnly";
+    case UpscalingScreen::BottomOnly:
+        return "BottomOnly";
     default:
         return "Invalid";
     }
@@ -113,6 +143,9 @@ void LogSettings() {
     log_setting("Renderer_PostProcessingShader", values.pp_shader_name.GetValue());
     log_setting("Renderer_FilterMode", values.filter_mode.GetValue());
     log_setting("Renderer_TextureFilter", GetTextureFilterName(values.texture_filter.GetValue()));
+    log_setting("Renderer_UpscalingMode", GetUpscalingModeName(values.upscaling_mode.GetValue()));
+    log_setting("Renderer_UpscalingStrength", values.upscaling_strength.GetValue());
+    log_setting("Renderer_UpscalingScreen", GetUpscalingScreenName(values.upscaling_screen.GetValue()));
     log_setting("Renderer_TextureSampling",
                 GetTextureSamplingName(values.texture_sampling.GetValue()));
     log_setting("Renderer_DelayGameRenderThreadUs", values.delay_game_render_thread_us.GetValue());
@@ -236,6 +269,9 @@ void RestoreGlobalState(bool is_powered_on) {
     values.use_integer_scaling.SetGlobal(true);
     values.frame_limit.SetGlobal(true);
     values.texture_filter.SetGlobal(true);
+    values.upscaling_mode.SetGlobal(true);
+    values.upscaling_strength.SetGlobal(true);
+    values.upscaling_screen.SetGlobal(true);
     values.texture_sampling.SetGlobal(true);
     values.delay_game_render_thread_us.SetGlobal(true);
     values.simulate_3ds_gpu_timings.SetGlobal(true);

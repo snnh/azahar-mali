@@ -222,7 +222,19 @@
     <string name="linear_filtering">线性过滤</string>
     <string name="linear_filtering_description">开启后，游戏视觉效果会更加平滑。</string>
     <string name="texture_filter_name">纹理滤镜</string>
-    <string name="texture_filter_description">通过对纹理使用滤镜来增强应用的视觉效果。支持的滤镜包括 Anime4K Ultrafast、Bicubic、ScaleForce、xBRZ freescale 和 MMPX。</string>
+    <string name="texture_filter_description">通过对纹理使用滤镜来增强应用的视觉效果。支持的滤镜包括 Anime4K Ultrafast、Bicubic、ScaleForce、xBRZ freescale、MMPX 和 SwinIR（IR 2x / 4x / 6x）。SwinIR 在 Vulkan 下使用 Transformer AI 模型进行画面/纹理增强，可与 FSR 1 整屏上采样组合使用。</string>
+    <string name="texture_filter_swinir2x" translatable="false">SwinIR 2x（IR）</string>
+    <string name="texture_filter_swinir4x" translatable="false">SwinIR 4x（IR）</string>
+    <string name="texture_filter_swinir6x" translatable="false">SwinIR 6x（IR）</string>
+    <string name="upscaling_mode_name">超分辨率模式</string>
+    <string name="upscaling_mode_description">在呈现模拟器画面时对最终图像进行超分辨率放大。FSR 1 在 Vulkan 下使用边缘自适应空间上采样（EASU）。要使用 Transformer AI 模型，请在“纹理滤镜”中选择 SwinIR（IR）；它会对高分辨率采样后的 240×400 画面异步推理，输出 480×800 的增强图像，之后可由 FSR 1 上采样到整屏。</string>
+    <string name="upscaling_strength_name">超分强度</string>
+    <string name="upscaling_strength_description">在标准双线性过滤（0%）和完整 FSR 1 EASU 超分（100%）之间混合。</string>
+    <string name="upscaling_screen_name">超分屏幕范围</string>
+    <string name="upscaling_screen_description">选择需要超分的屏幕；未选中的屏幕保持普通线性呈现。</string>
+    <string name="upscaling_screen_both">双屏</string>
+    <string name="upscaling_screen_top">仅上屏</string>
+    <string name="upscaling_screen_bottom">仅下屏</string>
     <string name="delay_render_thread">延迟游戏渲染线程</string>
     <string name="delay_render_thread_description">在游戏渲染线程向 GPU 提交数据时延迟线程。有助于解决（极少数）具有动态帧率应用的性能问题。</string>
     <string name="advanced">高级选项</string>

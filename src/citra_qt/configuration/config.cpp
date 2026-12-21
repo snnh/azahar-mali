@@ -745,6 +745,9 @@ void QtConfig::ReadRendererValues() {
     ReadGlobalSetting(Settings::values.bg_blue);
 
     ReadGlobalSetting(Settings::values.texture_filter);
+    ReadGlobalSetting(Settings::values.upscaling_mode);
+    ReadGlobalSetting(Settings::values.upscaling_strength);
+    ReadGlobalSetting(Settings::values.upscaling_screen);
     ReadGlobalSetting(Settings::values.texture_sampling);
 
     ReadGlobalSetting(Settings::values.delay_game_render_thread_us);
@@ -1307,6 +1310,9 @@ void QtConfig::SaveRendererValues() {
     WriteGlobalSetting(Settings::values.bg_blue);
 
     WriteGlobalSetting(Settings::values.texture_filter);
+    WriteGlobalSetting(Settings::values.upscaling_mode);
+    WriteGlobalSetting(Settings::values.upscaling_strength);
+    WriteGlobalSetting(Settings::values.upscaling_screen);
     WriteGlobalSetting(Settings::values.texture_sampling);
 
     WriteGlobalSetting(Settings::values.delay_game_render_thread_us);

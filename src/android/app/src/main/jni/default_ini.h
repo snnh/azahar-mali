@@ -278,7 +278,22 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # 3: ScaleForce
 # 4: xBRZ
 # 5: MMPX
+# 6: SwinIR 2x (IR / Transformer)
+# 7: SwinIR 4x (IR / Transformer)
+# 8: SwinIR 6x (IR / Transformer)
 )") DECLARE_KEY(texture_filter) BOOST_HANA_STRING(R"(
+
+# Upscaling mode for the final presentation pass (Vulkan)
+# 0 (default): Off, 1: FSR1 (EASU)
+)") DECLARE_KEY(upscaling_mode) BOOST_HANA_STRING(R"(
+
+# Upscaling blend strength, 0-100 (0 = bilinear, 100 = full FSR1 EASU)
+)") DECLARE_KEY(upscaling_strength) BOOST_HANA_STRING(R"(
+
+# Which screen(s) are upscaled
+# 0 (default): Both, 1: Top screen only, 2: Bottom screen only
+)") DECLARE_KEY(upscaling_screen) BOOST_HANA_STRING(R"(
+
 
 [Layout]
 # Layout for the screen inside the render window, landscape mode

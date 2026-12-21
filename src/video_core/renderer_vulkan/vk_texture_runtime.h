@@ -228,6 +228,11 @@ public:
         return height;
     }
 
+    /// Returns the native Vulkan format of the surface image
+    vk::Format GetFormat() const noexcept {
+        return traits.native;
+    }
+
     /// Returns resolution scale of the surface
     u32 GetResScale() const noexcept {
         return res_scale;

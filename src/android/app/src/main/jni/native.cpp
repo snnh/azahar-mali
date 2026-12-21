@@ -75,6 +75,7 @@
 #include "video_core/debug_utils/debug_utils.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
+#include "video_core/swinir_upscaler.h"
 
 #ifdef CITRA_PGO_GENERATE
 extern "C" int __llvm_profile_write_file(void);
@@ -218,6 +219,7 @@ static void TryShutdown() {
 
     system.Shutdown();
     system.EjectCartridge();
+    VideoCore::SwinIRUpscaler::Instance().Unload();
 
     window.reset();
     if (secondary_window) {
@@ -237,6 +239,54 @@ static void WaitForEmulationSurfaces(std::unique_lock<std::recursive_mutex>& sur
     surface_cv.wait_for(surface_lock, std::chrono::seconds(2),
                         [] { return s_secondary_surface != nullptr; });
     surface_cv.wait(surface_lock, [] { return s_surface != nullptr; });
+}
+
+static void EnsureSwinIRModelLoaded() {
+    auto& upscaler = VideoCore::SwinIRUpscaler::Instance();
+    if (!Settings::IsSwinIRTextureFilter(Settings::values.texture_filter.GetValue())) {
+        upscaler.Unload();
+        return;
+    }
+    if (!upscaler.NeedsModel()) {
+        return;
+    }
+
+    JNIEnv* env = IDCache::GetEnvForThread();
+    const jclass cls = IDCache::GetNativeLibraryClass();
+    const auto read_asset = [&](const char* method_name, std::vector<u8>& out) -> bool {
+        const jmethodID mid = env->GetStaticMethodID(cls, method_name, "()[B");
+        if (!mid) {
+            env->ExceptionClear();
+            LOG_WARNING(Frontend, "Unable to find NativeLibrary.{}", method_name);
+            return false;
+        }
+        auto asset = reinterpret_cast<jbyteArray>(env->CallStaticObjectMethod(cls, mid));
+        if (env->ExceptionCheck() || !asset) {
+            env->ExceptionClear();
+            LOG_WARNING(Frontend, "Failed to read SwinIR model asset via {}", method_name);
+            return false;
+        }
+        const jsize size = env->GetArrayLength(asset);
+        out.resize(static_cast<std::size_t>(size));
+        env->GetByteArrayRegion(asset, 0, size, reinterpret_cast<jbyte*>(out.data()));
+        env->DeleteLocalRef(asset);
+        return size > 0;
+    };
+
+    std::vector<u8> param;
+    std::vector<u8> bin;
+    if (!read_asset("loadSwinIRModelParam", param) ||
+        !read_asset("loadSwinIRModelBin", bin)) {
+        LOG_WARNING(Frontend, "SwinIR disabled: failed to read NCNN model assets");
+        return;
+    }
+    const std::size_t param_size = param.size();
+    const std::size_t bin_size = bin.size();
+    // Model loading and Vulkan inference happen on the SwinIR worker thread;
+    // this call only reads the assets and queues them.
+    upscaler.RequestModel(std::move(param), std::move(bin));
+    LOG_INFO(Frontend, "SwinIR NCNN model queued for background loading (param={}, bin={})",
+             param_size, bin_size);
 }
 
 static Core::System::ResultStatus RunCitra(const std::string& filepath) {
@@ -306,6 +356,7 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     Config game_config(program_id);
     system.ApplySettings();
     Settings::LogSettings();
+    EnsureSwinIRModelLoaded();
 
     bool opengl_windows = false;
     switch (Settings::GetWorkingGraphicsAPI()) {
@@ -1031,6 +1082,7 @@ void Java_org_citra_citra_1emu_NativeLibrary_reloadSettings([[maybe_unused]] JNI
     }
 
     system.ApplySettings();
+    EnsureSwinIRModelLoaded();
 }
 
 jdoubleArray Java_org_citra_citra_1emu_NativeLibrary_getPerfStats(JNIEnv* env,

@@ -2,6 +2,8 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <cmath>
+
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/memory_detect.h"
@@ -14,9 +16,11 @@
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/vk_memory_util.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/swinir_upscaler.h"
 
 #include "video_core/host_shaders/vulkan_present_anaglyph_frag.h"
 #include "video_core/host_shaders/vulkan_present_frag.h"
+#include "video_core/host_shaders/vulkan_present_fsr_frag.h"
 #include "video_core/host_shaders/vulkan_present_interlaced_frag.h"
 #include "video_core/host_shaders/vulkan_present_vert.h"
 
@@ -105,6 +109,40 @@ static bool IsLowRefreshRate() {
     // We have no available method of checking refresh rate. Just assume that everything is fine :)
     return false;
 }
+
+std::vector<u8> ScaleRGBA(const std::vector<u8>& src, u32 sw, u32 sh, u32 dw, u32 dh) {
+    std::vector<u8> dst(static_cast<std::size_t>(dw) * dh * 4);
+    const f32 scale_x = static_cast<f32>(sw) / static_cast<f32>(dw);
+    const f32 scale_y = static_cast<f32>(sh) / static_cast<f32>(dh);
+    for (u32 y = 0; y < dh; ++y) {
+        const f32 fy = std::clamp((y + 0.5f) * scale_y - 0.5f, 0.0f,
+                                  static_cast<f32>(sh - 1));
+        const u32 y0 = static_cast<u32>(std::floor(fy));
+        const u32 y1 = std::min(y0 + 1, sh - 1);
+        const f32 wy = fy - static_cast<f32>(y0);
+        for (u32 x = 0; x < dw; ++x) {
+            const f32 fx = std::clamp((x + 0.5f) * scale_x - 0.5f, 0.0f,
+                                      static_cast<f32>(sw - 1));
+            const u32 x0 = static_cast<u32>(std::floor(fx));
+            const u32 x1 = std::min(x0 + 1, sw - 1);
+            const f32 wx = fx - static_cast<f32>(x0);
+            const u8* p00 = src.data() + (static_cast<std::size_t>(y0) * sw + x0) * 4;
+            const u8* p10 = src.data() + (static_cast<std::size_t>(y0) * sw + x1) * 4;
+            const u8* p01 = src.data() + (static_cast<std::size_t>(y1) * sw + x0) * 4;
+            const u8* p11 = src.data() + (static_cast<std::size_t>(y1) * sw + x1) * 4;
+            u8* out = dst.data() + (static_cast<std::size_t>(y) * dw + x) * 4;
+            for (u32 c = 0; c < 3; ++c) {
+                const f32 top = p00[c] * (1.0f - wx) + p10[c] * wx;
+                const f32 bottom = p01[c] * (1.0f - wx) + p11[c] * wx;
+                const f32 value = top * (1.0f - wy) + bottom * wy;
+                out[c] = static_cast<u8>(std::clamp(std::lround(value), 0L, 255L));
+            }
+            out[3] = 255;
+        }
+    }
+    return dst;
+}
+
 } // Anonymous namespace
 
 RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
@@ -129,6 +167,7 @@ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
     CompileShaders();
     BuildLayouts();
     BuildPipelines();
+    ReloadPipeline(render_window.GetFramebufferLayout().render_3d_mode);
     CreateScreenTextures();
     if (secondary_window) {
         secondary_present_window_ptr = std::make_unique<PresentWindow>(
@@ -141,6 +180,25 @@ RendererVulkan::~RendererVulkan() {
     scheduler.Finish();
     main_present_window.WaitPresent();
     device.waitIdle();
+
+    if (ai_staging_buffer) {
+        vmaDestroyBuffer(instance.GetAllocator(), ai_staging_buffer, ai_staging_allocation);
+        ai_staging_buffer = nullptr;
+        ai_staging_allocation = VK_NULL_HANDLE;
+        ai_staging_mapped = nullptr;
+        ai_staging_size = 0;
+    }
+    for (auto& info : ai_textures) {
+        if (info.image_view) {
+            device.destroyImageView(info.image_view);
+            info.image_view = nullptr;
+        }
+        if (info.image) {
+            vmaDestroyImage(instance.GetAllocator(), info.image, info.allocation);
+            info.image = nullptr;
+            info.allocation = VK_NULL_HANDLE;
+        }
+    }
 
     device.destroyShaderModule(present_vertex_shader);
     for (u32 i = 0; i < PRESENT_PIPELINES; i++) {
@@ -173,14 +231,530 @@ void RendererVulkan::PrepareRendertarget() {
         texture.width = framebuffer.width;
         texture.height = framebuffer.height;
 
+        screen_infos[i].source_image = nullptr;
+        screen_infos[i].source_format = vk::Format::eUndefined;
+        screen_infos[i].source_width = 0;
+        screen_infos[i].source_height = 0;
+
         const auto color_fill = fb_id == 0 ? regs_lcd.color_fill_top : regs_lcd.color_fill_bottom;
         if (color_fill.is_enabled) {
             screen_infos[i].image_view = texture.image_view;
+            screen_infos[i].source_image = texture.image;
+            screen_infos[i].source_format = vk::Format::eR8G8B8A8Unorm;
+            screen_infos[i].source_width = 1;
+            screen_infos[i].source_height = 1;
             FillScreen(color_fill.AsVector(), texture);
             continue;
         }
 
         LoadFBToScreenInfo(framebuffer, screen_infos[i], i == 1);
+    }
+    ApplySwinIR();
+}
+
+bool RendererVulkan::ShouldUpscaleScreen(u32 screen_id) const {
+    const auto screen = Settings::values.upscaling_screen.GetValue();
+    if (screen == Settings::UpscalingScreen::Both) {
+        return true;
+    }
+    const bool is_bottom = screen_id == 2;
+    if (screen == Settings::UpscalingScreen::TopOnly) {
+        return !is_bottom;
+    }
+    return is_bottom;
+}
+
+bool RendererVulkan::EnsureAiStagingBuffer(std::size_t size) {
+    if (ai_staging_buffer && ai_staging_size >= size) {
+        return true;
+    }
+    if (ai_staging_buffer) {
+        vmaDestroyBuffer(instance.GetAllocator(), ai_staging_buffer, ai_staging_allocation);
+        ai_staging_buffer = nullptr;
+        ai_staging_allocation = VK_NULL_HANDLE;
+        ai_staging_mapped = nullptr;
+        ai_staging_size = 0;
+    }
+
+    const VkBufferCreateInfo buffer_info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = size,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    const VmaAllocationCreateInfo alloc_info = {
+        .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                 VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+        .requiredFlags = 0,
+        .preferredFlags = 0,
+        .pool = VK_NULL_HANDLE,
+        .pUserData = nullptr,
+    };
+    VkBuffer unsafe_buffer{};
+    VmaAllocation allocation{};
+    VmaAllocationInfo mapped_info{};
+    const VkResult result = vmaCreateBuffer(instance.GetAllocator(), &buffer_info, &alloc_info,
+                                             &unsafe_buffer, &allocation, &mapped_info);
+    if (result != VK_SUCCESS) {
+        LOG_ERROR(Render_Vulkan, "Failed to allocate AI staging buffer ({})", result);
+        return false;
+    }
+    ai_staging_buffer = vk::Buffer{unsafe_buffer};
+    ai_staging_allocation = allocation;
+    ai_staging_mapped = mapped_info.pMappedData;
+    ai_staging_size = size;
+    return true;
+}
+
+bool RendererVulkan::ReadScreenRGBA(const ScreenInfo& info, std::vector<u8>& rgba, u32& width,
+                                    u32& height) {
+    const u32 src_w = info.source_width;
+    const u32 src_h = info.source_height;
+    if (!info.source_image || src_w < 240 || src_h < 320) {
+        return false;
+    }
+
+    u32 native_height = 0;
+    const auto matches_aspect = [&](u32 target_height) {
+        const u64 lhs = static_cast<u64>(src_h) * 240;
+        const u64 rhs = static_cast<u64>(src_w) * target_height;
+        const u64 diff = lhs > rhs ? lhs - rhs : rhs - lhs;
+        return diff * 100 <= rhs;
+    };
+    if (matches_aspect(400)) {
+        native_height = 400;
+    } else if (matches_aspect(320)) {
+        native_height = 320;
+    } else {
+        if (!ai_format_warned) {
+            ai_format_warned = true;
+            LOG_WARNING(Render_Vulkan, "SwinIR: unsupported framebuffer aspect {}x{}", src_w,
+                        src_h);
+        }
+        return false;
+    }
+
+    if (info.texcoords.left != 0.0f || info.texcoords.top != 0.0f ||
+        info.texcoords.right != 1.0f || info.texcoords.bottom != 1.0f) {
+        return false;
+    }
+
+    std::size_t bytes_per_pixel = 0;
+    switch (info.source_format) {
+    case vk::Format::eR8G8B8A8Unorm:
+    case vk::Format::eB8G8R8A8Unorm:
+        bytes_per_pixel = 4;
+        break;
+    case vk::Format::eB8G8R8Unorm:
+        bytes_per_pixel = 3;
+        break;
+    default:
+        if (!ai_format_warned) {
+            ai_format_warned = true;
+            LOG_WARNING(Render_Vulkan, "SwinIR: unsupported framebuffer format {}",
+                        vk::to_string(info.source_format));
+        }
+        return false;
+    }
+
+    const auto format_props =
+        instance.GetPhysicalDevice().getFormatProperties(info.source_format);
+    if (!(format_props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eTransferSrc)) {
+        if (!ai_format_warned) {
+            ai_format_warned = true;
+            LOG_WARNING(Render_Vulkan, "SwinIR: framebuffer format {} has no transfer support",
+                        vk::to_string(info.source_format));
+        }
+        return false;
+    }
+
+    const std::size_t raw_size =
+        static_cast<std::size_t>(src_w) * src_h * bytes_per_pixel;
+    if (!EnsureAiStagingBuffer(raw_size)) {
+        return false;
+    }
+
+    renderpass_cache.EndRendering();
+    scheduler.Record([this, image = info.source_image, w = src_w, h = src_h](vk::CommandBuffer cmdbuf) {
+        const vk::ImageSubresourceRange range = {
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        };
+        const vk::ImageMemoryBarrier pre_barrier = {
+            .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+            .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+        const vk::ImageMemoryBarrier post_barrier = {
+            .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+            .dstAccessMask = vk::AccessFlagBits::eMemoryWrite,
+            .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+        const vk::BufferImageCopy copy = {
+            .bufferOffset = 0,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource =
+                {
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .mipLevel = 0,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {w, h, 1},
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                               vk::PipelineStageFlagBits::eTransfer,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, pre_barrier);
+        cmdbuf.copyImageToBuffer(image, vk::ImageLayout::eTransferSrcOptimal, ai_staging_buffer,
+                                 copy);
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                               vk::PipelineStageFlagBits::eAllCommands,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
+    });
+    scheduler.Finish();
+    vmaInvalidateAllocation(instance.GetAllocator(), ai_staging_allocation, 0, raw_size);
+
+    const auto* raw = static_cast<const u8*>(ai_staging_mapped);
+    if (!raw) {
+        return false;
+    }
+
+    const auto read_rgb = [&](u32 x, u32 y, f32& r, f32& g, f32& b) {
+        const u8* src = raw + (static_cast<std::size_t>(y) * src_w + x) * bytes_per_pixel;
+        if (info.source_format == vk::Format::eR8G8B8A8Unorm) {
+            r = src[0];
+            g = src[1];
+            b = src[2];
+        } else if (info.source_format == vk::Format::eB8G8R8Unorm) {
+            r = src[2];
+            g = src[1];
+            b = src[0];
+        } else {
+            r = src[2];
+            g = src[1];
+            b = src[0];
+        }
+    };
+
+    width = 240;
+    height = native_height;
+    rgba.resize(static_cast<std::size_t>(width) * height * 4);
+
+    if (src_w == width && src_h == height) {
+        for (std::size_t i = 0; i < static_cast<std::size_t>(width) * height; ++i) {
+            f32 r;
+            f32 g;
+            f32 b;
+            read_rgb(static_cast<u32>(i % width), static_cast<u32>(i / width), r, g, b);
+            u8* dst = rgba.data() + i * 4;
+            dst[0] = static_cast<u8>(std::lround(r));
+            dst[1] = static_cast<u8>(std::lround(g));
+            dst[2] = static_cast<u8>(std::lround(b));
+            dst[3] = 255;
+        }
+    } else {
+        const f32 sx_scale = static_cast<f32>(src_w) / width;
+        const f32 sy_scale = static_cast<f32>(src_h) / height;
+        for (u32 dy = 0; dy < height; ++dy) {
+            const f32 y0 = dy * sy_scale;
+            const f32 y1 = (dy + 1) * sy_scale;
+            const int sy0 = static_cast<int>(std::floor(y0));
+            const int sy1 = std::min(static_cast<int>(std::ceil(y1)), static_cast<int>(src_h));
+            for (u32 dx = 0; dx < width; ++dx) {
+                const f32 x0 = dx * sx_scale;
+                const f32 x1 = (dx + 1) * sx_scale;
+                const int sx0 = static_cast<int>(std::floor(x0));
+                const int sx1 = std::min(static_cast<int>(std::ceil(x1)), static_cast<int>(src_w));
+                f64 r_sum = 0.0;
+                f64 g_sum = 0.0;
+                f64 b_sum = 0.0;
+                f64 weight_sum = 0.0;
+                for (int sy = sy0; sy < sy1; ++sy) {
+                    const f32 wy =
+                        std::max(0.0f, std::min(y1, static_cast<f32>(sy + 1)) -
+                                           std::max(y0, static_cast<f32>(sy)));
+                    if (wy <= 0.0f) {
+                        continue;
+                    }
+                    for (int sx = sx0; sx < sx1; ++sx) {
+                        const f32 wx =
+                            std::max(0.0f, std::min(x1, static_cast<f32>(sx + 1)) -
+                                               std::max(x0, static_cast<f32>(sx)));
+                        if (wx <= 0.0f) {
+                            continue;
+                        }
+                        f32 r;
+                        f32 g;
+                        f32 b;
+                        read_rgb(static_cast<u32>(sx), static_cast<u32>(sy), r, g, b);
+                        const f64 w = static_cast<f64>(wx) * wy;
+                        r_sum += r * w;
+                        g_sum += g * w;
+                        b_sum += b * w;
+                        weight_sum += w;
+                    }
+                }
+                u8* dst = rgba.data() + (static_cast<std::size_t>(dy) * width + dx) * 4;
+                const f64 inv = weight_sum > 0.0 ? 1.0 / weight_sum : 0.0;
+                dst[0] = static_cast<u8>(std::clamp(std::lround(r_sum * inv), 0L, 255L));
+                dst[1] = static_cast<u8>(std::clamp(std::lround(g_sum * inv), 0L, 255L));
+                dst[2] = static_cast<u8>(std::clamp(std::lround(b_sum * inv), 0L, 255L));
+                dst[3] = 255;
+            }
+        }
+    }
+
+    if (src_w != 240 && (ai_last_source_width != src_w || ai_last_source_height != src_h)) {
+        ai_last_source_width = src_w;
+        ai_last_source_height = src_h;
+        LOG_INFO(Render_Vulkan,
+                 "SwinIR sampled {}x{} framebuffer to 240x{} for model input (supersampling)",
+                 src_w, src_h, native_height);
+    }
+    return true;
+}
+bool RendererVulkan::UploadAiTexture(u32 screen_id, const u8* data, u32 width, u32 height) {
+    if (screen_id >= ai_textures.size() || !data || width == 0 || height == 0) {
+        return false;
+    }
+    TextureInfo& texture = ai_textures[screen_id];
+    const vk::Device device = instance.GetDevice();
+    const bool recreate = !texture.image || texture.width != width || texture.height != height;
+    if (recreate) {
+        scheduler.Finish();
+        if (texture.image_view) {
+            device.destroyImageView(texture.image_view);
+            texture.image_view = nullptr;
+        }
+        if (texture.image) {
+            vmaDestroyImage(instance.GetAllocator(), texture.image, texture.allocation);
+            texture.image = nullptr;
+            texture.allocation = VK_NULL_HANDLE;
+        }
+
+        constexpr vk::Format format = vk::Format::eR8G8B8A8Unorm;
+        const vk::ImageCreateInfo image_info = {
+            .imageType = vk::ImageType::e2D,
+            .format = format,
+            .extent = {width, height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+        };
+        const VmaAllocationCreateInfo alloc_info = {
+            .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+            .requiredFlags = 0,
+            .preferredFlags = 0,
+            .pool = VK_NULL_HANDLE,
+            .pUserData = nullptr,
+        };
+        VkImage unsafe_image{};
+        VmaAllocation allocation{};
+        VkImageCreateInfo unsafe_info = static_cast<VkImageCreateInfo>(image_info);
+        if (vmaCreateImage(instance.GetAllocator(), &unsafe_info, &alloc_info, &unsafe_image,
+                           &allocation, nullptr) != VK_SUCCESS) {
+            LOG_ERROR(Render_Vulkan, "Failed to allocate SwinIR output texture");
+            return false;
+        }
+        texture.image = vk::Image{unsafe_image};
+        texture.allocation = allocation;
+        texture.width = width;
+        texture.height = height;
+        const vk::ImageViewCreateInfo view_info = {
+            .image = texture.image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = format,
+            .subresourceRange{
+                .aspectMask = vk::ImageAspectFlagBits::eColor,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        };
+        texture.image_view = device.createImageView(view_info);
+    }
+
+    const std::size_t size = static_cast<std::size_t>(width) * height * 4;
+    if (!EnsureAiStagingBuffer(size)) {
+        return false;
+    }
+    std::memcpy(ai_staging_mapped, data, size);
+    vmaFlushAllocation(instance.GetAllocator(), ai_staging_allocation, 0, size);
+
+    const vk::ImageLayout old_layout =
+        recreate ? vk::ImageLayout::eUndefined : vk::ImageLayout::eGeneral;
+    scheduler.Record([this, image = texture.image, width, height, old_layout](vk::CommandBuffer cmdbuf) {
+        const vk::ImageSubresourceRange range = {
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        };
+        const vk::ImageMemoryBarrier pre_barrier = {
+            .srcAccessMask = vk::AccessFlagBits::eNone,
+            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .oldLayout = old_layout,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+        const vk::ImageMemoryBarrier post_barrier = {
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+        const vk::BufferImageCopy copy = {
+            .bufferOffset = 0,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource =
+                {
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .mipLevel = 0,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {width, height, 1},
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                               vk::PipelineStageFlagBits::eTransfer,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, pre_barrier);
+        cmdbuf.copyBufferToImage(ai_staging_buffer, image,
+                                 vk::ImageLayout::eTransferDstOptimal, copy);
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                               vk::PipelineStageFlagBits::eAllCommands,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
+    });
+    scheduler.Finish();
+    return true;
+}
+
+void RendererVulkan::ApplySwinIR() {
+    if (!Settings::IsSwinIRTextureFilter(Settings::values.texture_filter.GetValue())) {
+        ai_unavailable_logged = false;
+        ai_timeout_logged = false;
+        ai_has_texture.fill(false);
+        return;
+    }
+    auto& upscaler = VideoCore::SwinIRUpscaler::Instance();
+    if (!upscaler.IsReady()) {
+        if (!ai_unavailable_logged) {
+            ai_unavailable_logged = true;
+            LOG_WARNING(Render_Vulkan,
+                        "SwinIR selected but the model is not loaded yet; using linear present");
+        }
+        return;
+    }
+    ai_unavailable_logged = false;
+
+    const auto& layout = render_window.GetFramebufferLayout();
+    const bool mono_top = layout.render_3d_mode == Settings::StereoRenderOption::Off;
+    const u32 top_eye = static_cast<u32>(Settings::values.mono_render_option.GetValue());
+
+    const auto screen_eligible = [&](u32 screen_id) {
+        if (screen_id == 2) {
+            if (!layout.bottom_screen_enabled) {
+                return false;
+            }
+        } else if (!layout.top_screen_enabled || (mono_top && screen_id != top_eye)) {
+            return false;
+        }
+        return ShouldUpscaleScreen(screen_id);
+    };
+
+    VideoCore::SwinIROutput ai_output;
+    while (upscaler.TakeOutput(ai_output)) {
+        if (ai_output.tag >= ai_textures.size() || !ai_output.rgba) {
+            continue;
+        }
+        const u32 ai_scale =
+            Settings::GetSwinIRScale(Settings::values.texture_filter.GetValue());
+        bool uploaded = false;
+        if (ai_scale == 2) {
+            uploaded = UploadAiTexture(ai_output.tag, ai_output.rgba->data(), ai_output.width,
+                                       ai_output.height);
+        } else {
+            const u32 out_width = ai_output.width * ai_scale / 2;
+            const u32 out_height = ai_output.height * ai_scale / 2;
+            const std::vector<u8> scaled =
+                ScaleRGBA(*ai_output.rgba, ai_output.width, ai_output.height, out_width, out_height);
+            uploaded = UploadAiTexture(ai_output.tag, scaled.data(), out_width, out_height);
+        }
+        if (uploaded) {
+            ai_has_texture[ai_output.tag] = true;
+            ai_last_output[ai_output.tag] = std::chrono::steady_clock::now();
+            ai_timeout_logged = false;
+        }
+    }
+
+    // Submit at most one new frame per render pass, and only when the worker
+    // is idle. The emulation/render thread never waits for inference.
+    if (!upscaler.IsBusy() && upscaler.IsReady()) {
+        for (u32 attempt = 0; attempt < screen_infos.size(); ++attempt) {
+            const u32 screen_id = ai_next_screen;
+            ai_next_screen = (ai_next_screen + 1) % static_cast<u32>(screen_infos.size());
+            if (!screen_eligible(screen_id)) {
+                continue;
+            }
+            const ScreenInfo& info = screen_infos[screen_id];
+            std::vector<u8> rgba;
+            u32 width = 0;
+            u32 height = 0;
+            if (!ReadScreenRGBA(info, rgba, width, height)) {
+                continue;
+            }
+            upscaler.SubmitFrame(screen_id, rgba.data(), width, height);
+            break;
+        }
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    for (u32 screen_id = 0; screen_id < screen_infos.size(); ++screen_id) {
+        if (!screen_eligible(screen_id) || !ai_has_texture[screen_id]) {
+            continue;
+        }
+        if (now - ai_last_output[screen_id] > std::chrono::seconds(2)) {
+            if (!ai_timeout_logged && upscaler.IsBusy()) {
+                ai_timeout_logged = true;
+                LOG_WARNING(Render_Vulkan,
+                            "SwinIR inference is taking too long; keeping linear present until it recovers");
+            }
+            ai_has_texture[screen_id] = false;
+            continue;
+        }
+        // AI result becomes the screen texture; FSR1 (if enabled) upscales it to the window.
+        screen_infos[screen_id].image_view = ai_textures[screen_id].image_view;
+        screen_infos[screen_id].texture.width = ai_textures[screen_id].width;
+        screen_infos[screen_id].texture.height = ai_textures[screen_id].height;
+        screen_infos[screen_id].texcoords = Common::Rectangle<f32>(0.f, 0.f, 1.f, 1.f);
     }
 }
 
@@ -303,6 +877,8 @@ void RendererVulkan::CompileShaders() {
     present_shaders[1] = Compile(HostShaders::VULKAN_PRESENT_ANAGLYPH_FRAG,
                                  vk::ShaderStageFlagBits::eFragment, device, preamble);
     present_shaders[2] = Compile(HostShaders::VULKAN_PRESENT_INTERLACED_FRAG,
+                                 vk::ShaderStageFlagBits::eFragment, device, preamble);
+    present_shaders[3] = Compile(HostShaders::VULKAN_PRESENT_FSR_FRAG,
                                  vk::ShaderStageFlagBits::eFragment, device, preamble);
 
     cursor_vertex_shader =
@@ -718,17 +1294,27 @@ void RendererVulkan::FillScreen(Common::Vec3<u8> color, const TextureInfo& textu
 }
 
 void RendererVulkan::ReloadPipeline(Settings::StereoRenderOption render_3d) {
+    const auto upscaling_mode = Settings::values.upscaling_mode.GetValue();
+    const bool fsr_enabled = upscaling_mode == Settings::UpscalingMode::Fsr1Easu;
     switch (render_3d) {
     case Settings::StereoRenderOption::Anaglyph:
         current_pipeline = 1;
+        if (fsr_enabled) {
+            LOG_WARNING(Render_Vulkan,
+                        "Anaglyph 3D does not support FSR1 upscaling yet; using linear present");
+        }
         break;
     case Settings::StereoRenderOption::Interlaced:
     case Settings::StereoRenderOption::ReverseInterlaced:
         current_pipeline = 2;
         draw_info.reverse_interlaced = render_3d == Settings::StereoRenderOption::ReverseInterlaced;
+        if (fsr_enabled) {
+            LOG_WARNING(Render_Vulkan,
+                        "Interlaced 3D does not support FSR1 upscaling yet; using linear present");
+        }
         break;
     default:
-        current_pipeline = 0;
+        current_pipeline = fsr_enabled ? 3 : 0;
         break;
     }
 }
@@ -785,11 +1371,19 @@ void RendererVulkan::DrawSingleScreen(u32 screen_id, float x, float y, float w, 
     vertex_buffer.Commit(size);
 
     const u32 scale_factor = GetResolutionScaleFactor();
+    u32 source_width = screen_info.texture.width * scale_factor;
+    u32 source_height = screen_info.texture.height * scale_factor;
+    if (Settings::IsSwinIRTextureFilter(Settings::values.texture_filter.GetValue()) &&
+        ai_has_texture[screen_id] && ai_textures[screen_id].image_view &&
+        static_cast<VkImageView>(screen_info.image_view) ==
+            static_cast<VkImageView>(ai_textures[screen_id].image_view)) {
+        source_width = ai_textures[screen_id].width;
+        source_height = ai_textures[screen_id].height;
+    }
     draw_info.i_resolution =
-        Common::MakeVec(static_cast<f32>(screen_info.texture.width * scale_factor),
-                        static_cast<f32>(screen_info.texture.height * scale_factor),
-                        1.0f / static_cast<f32>(screen_info.texture.width * scale_factor),
-                        1.0f / static_cast<f32>(screen_info.texture.height * scale_factor));
+        Common::MakeVec(static_cast<f32>(source_width), static_cast<f32>(source_height),
+                        1.0f / static_cast<f32>(source_width),
+                        1.0f / static_cast<f32>(source_height));
     draw_info.o_resolution = Common::MakeVec(h, w, 1.0f / h, 1.0f / w);
     draw_info.screen_id_l = screen_id;
 
@@ -857,11 +1451,19 @@ void RendererVulkan::DrawSingleScreenStereo(u32 screen_id_l, u32 screen_id_r, fl
     vertex_buffer.Commit(size);
 
     const u32 scale_factor = GetResolutionScaleFactor();
+    u32 source_width = screen_info_l.texture.width * scale_factor;
+    u32 source_height = screen_info_l.texture.height * scale_factor;
+    if (Settings::IsSwinIRTextureFilter(Settings::values.texture_filter.GetValue()) &&
+        ai_has_texture[screen_id_l] && ai_textures[screen_id_l].image_view &&
+        static_cast<VkImageView>(screen_info_l.image_view) ==
+            static_cast<VkImageView>(ai_textures[screen_id_l].image_view)) {
+        source_width = ai_textures[screen_id_l].width;
+        source_height = ai_textures[screen_id_l].height;
+    }
     draw_info.i_resolution =
-        Common::MakeVec(static_cast<f32>(screen_info_l.texture.width * scale_factor),
-                        static_cast<f32>(screen_info_l.texture.height * scale_factor),
-                        1.0f / static_cast<f32>(screen_info_l.texture.width * scale_factor),
-                        1.0f / static_cast<f32>(screen_info_l.texture.height * scale_factor));
+        Common::MakeVec(static_cast<f32>(source_width), static_cast<f32>(source_height),
+                        1.0f / static_cast<f32>(source_width),
+                        1.0f / static_cast<f32>(source_height));
     draw_info.o_resolution = Common::MakeVec(h, w, 1.0f / h, 1.0f / w);
     draw_info.screen_id_l = screen_id_l;
     draw_info.screen_id_r = screen_id_r;
@@ -1016,6 +1618,9 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
     const auto& top_screen = layout.top_screen;
     const auto& bottom_screen = layout.bottom_screen;
     draw_info.modelview = MakeOrthographicMatrix(layout.width, layout.height);
+    draw_info.upscaling_strength =
+        static_cast<f32>(Settings::values.upscaling_strength.GetValue()) / 100.0f;
+    draw_info.upscaling_screen = static_cast<int>(Settings::values.upscaling_screen.GetValue());
 
     draw_info.layer = 0;
 

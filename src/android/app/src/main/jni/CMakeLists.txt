@@ -35,6 +35,9 @@ add_library(citra-android SHARED
 )
 
 target_link_libraries(citra-android PRIVATE audio_core citra_common citra_core input_common network)
+if (ANDROID)
+    target_include_directories(citra-android PRIVATE ${CMAKE_SOURCE_DIR}/externals/ncnn/include)
+endif()
 target_link_libraries(citra-android PRIVATE android camera2ndk inih jnigraphics log mediandk yuv)
 
 # Only the JNI entry points need to be visible from the final shared library; keep static library

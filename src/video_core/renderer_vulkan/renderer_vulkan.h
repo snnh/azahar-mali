@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <chrono>
+
 #include "common/common_types.h"
 #include "common/math_util.h"
 #include "video_core/renderer_base.h"
@@ -51,6 +53,12 @@ struct ScreenInfo {
     TextureInfo texture;
     Common::Rectangle<f32> texcoords;
     vk::ImageView image_view;
+
+    // Source image used by the AI upscaler. Filled by AccelerateDisplay().
+    vk::Image source_image{};
+    vk::Format source_format = vk::Format::eUndefined;
+    u32 source_width = 0;
+    u32 source_height = 0;
 };
 
 struct PresentUniformData {
@@ -61,12 +69,15 @@ struct PresentUniformData {
     int screen_id_r = 0;
     int layer = 0;
     int reverse_interlaced = 0;
+    f32 upscaling_strength = 1.0f;
+    int upscaling_screen = 0;
 };
-static_assert(sizeof(PresentUniformData) == 112,
+static_assert(sizeof(PresentUniformData) == 120,
               "PresentUniformData does not structure in shader!");
 
 class RendererVulkan : public VideoCore::RendererBase {
-    static constexpr std::size_t PRESENT_PIPELINES = 3;
+    // 0: plain linear, 1: anaglyph, 2: interlaced, 3: plain FSR1 EASU.
+    static constexpr std::size_t PRESENT_PIPELINES = 4;
 
 public:
     explicit RendererVulkan(Core::System& system, Pica::PicaCore& pica, Frontend::EmuWindow& window,
@@ -117,6 +128,12 @@ private:
                             bool right_eye);
     void FillScreen(Common::Vec3<u8> color, const TextureInfo& texture);
 
+    bool EnsureAiStagingBuffer(std::size_t size);
+    bool ReadScreenRGBA(const ScreenInfo& info, std::vector<u8>& rgba, u32& width, u32& height);
+    bool UploadAiTexture(u32 screen_id, const u8* data, u32 width, u32 height);
+    void ApplySwinIR();
+    bool ShouldUpscaleScreen(u32 screen_id) const;
+
 private:
     Memory::MemorySystem& memory;
     Pica::PicaCore& pica;
@@ -149,6 +166,20 @@ private:
     vk::ShaderModule cursor_fragment_shader{};
     vk::Pipeline cursor_pipeline{};
     vk::UniquePipelineLayout cursor_pipeline_layout{};
+
+    vk::Buffer ai_staging_buffer{};
+    VmaAllocation ai_staging_allocation = VK_NULL_HANDLE;
+    void* ai_staging_mapped = nullptr;
+    std::size_t ai_staging_size = 0;
+    std::array<TextureInfo, 3> ai_textures{};
+    std::array<bool, 3> ai_has_texture{};
+    std::array<std::chrono::steady_clock::time_point, 3> ai_last_output{};
+    u32 ai_next_screen = 0;
+    bool ai_unavailable_logged = false;
+    bool ai_format_warned = false;
+    bool ai_timeout_logged = false;
+    u32 ai_last_source_width = 0;
+    u32 ai_last_source_height = 0;
     bool isSecondaryWindow;
     bool secondaryWindowEnabled;
     bool screenRendered;

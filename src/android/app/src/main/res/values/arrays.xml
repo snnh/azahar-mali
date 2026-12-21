@@ -322,6 +322,9 @@
         <item>@string/scaleforce</item>
         <item>@string/xbrz</item>
         <item>@string/mmpx</item>
+        <item>@string/texture_filter_swinir2x</item>
+        <item>@string/texture_filter_swinir4x</item>
+        <item>@string/texture_filter_swinir6x</item>
     </string-array>
 
     <integer-array name="textureFilterValues">
@@ -331,6 +334,31 @@
         <item>3</item>
         <item>4</item>
         <item>5</item>
+        <item>6</item>
+        <item>7</item>
+        <item>8</item>
+    </integer-array>
+
+    <string-array name="upscalingModeNames">
+        <item>@string/none</item>
+        <item>@string/upscaling_fsr1_easu</item>
+    </string-array>
+
+    <integer-array name="upscalingModeValues">
+        <item>0</item>
+        <item>1</item>
+    </integer-array>
+
+    <string-array name="upscalingScreenNames">
+        <item>@string/upscaling_screen_both</item>
+        <item>@string/upscaling_screen_top</item>
+        <item>@string/upscaling_screen_bottom</item>
+    </string-array>
+
+    <integer-array name="upscalingScreenValues">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
     </integer-array>
 
     <string-array name="textureSamplingNames">

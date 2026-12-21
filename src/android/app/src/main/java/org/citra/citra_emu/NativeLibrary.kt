@@ -696,6 +696,25 @@ object NativeLibrary {
      */
     external fun logDeviceInfo()
 
+    private fun readSwinIRModelAsset(name: String): ByteArray? {
+        return try {
+            CitraApplication.appContext.assets.open("models/$name").use { it.readBytes() }
+        } catch (e: Exception) {
+            Log.error("Failed to load SwinIR NCNN model asset $name: $e")
+            null
+        }
+    }
+
+    @Keep
+    @JvmStatic
+    fun loadSwinIRModelParam(): ByteArray? =
+        readSwinIRModelAsset("swinir_s_x2_400x240.param")
+
+    @Keep
+    @JvmStatic
+    fun loadSwinIRModelBin(): ByteArray? =
+        readSwinIRModelAsset("swinir_s_x2_400x240.bin")
+
     enum class CompressStatus(val value: Int) {
         SUCCESS(0),
         COMPRESS_UNSUPPORTED(1),
