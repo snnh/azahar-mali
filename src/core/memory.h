@@ -6,8 +6,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 #include <boost/serialization/array.hpp>
 #include <boost/serialization/vector.hpp>
 #include "common/common_types.h"
@@ -24,6 +26,11 @@ class System;
 
 namespace AudioCore {
 class DspInterface;
+}
+
+namespace Common {
+class AddressSpaceView;
+class SharedBacking;
 }
 
 namespace Memory {
@@ -60,6 +67,9 @@ enum class PageType : u8 {
  * requires an indexed fetch and a check for NULL.
  */
 struct PageTable {
+    PageTable();
+    ~PageTable();
+
     /**
      * Array of memory pointers backing each page. An entry can only be non-null if the
      * corresponding entry in the `attributes` array is of type `Memory`.
@@ -68,13 +78,24 @@ struct PageTable {
     // The reason for this rigmarole is to keep the 'raw' and 'refs' arrays in sync.
     // We need 'raw' for dynarmic and 'refs' for serialization
     struct Pointers {
+        Pointers();
+        ~Pointers();
 
         struct Entry {
             Entry(Pointers& pointers_, VAddr idx_) : pointers(pointers_), idx(idx_) {}
 
             Entry& operator=(MemoryRef value) {
-                pointers.raw[idx] = AdjustRawPointer(value.GetPtr(), idx);
+                u8* const new_raw = AdjustRawPointer(value.GetPtr(), idx);
+#ifdef CITRA_FASTMEM
+                const bool host_changed = pointers.raw[idx] != new_raw;
+#endif
+                pointers.raw[idx] = new_raw;
                 pointers.refs[idx] = std::move(value);
+#ifdef CITRA_FASTMEM
+                if (host_changed && pointers.host_view) {
+                    pointers.NoteChange(idx);
+                }
+#endif
                 return *this;
             }
 
@@ -106,7 +127,27 @@ struct PageTable {
             return refs[idx];
         }
 
+#ifdef CITRA_FASTMEM
+        /// Host view of this emulated address space for Dynarmic fastmem; null if unavailable.
+        [[nodiscard]] u8* HostView() const;
+        /// Gather page-table changes and update the host view in contiguous runs.
+        void BeginChanges();
+        void EndChanges();
+        void ResetView();
+#endif
+
     private:
+#ifdef CITRA_FASTMEM
+        void NoteChange(std::size_t idx);
+        void ApplyToView(std::size_t first, std::size_t count, bool skip_unmap = false);
+        template <typename MapFn, typename UnmapFn>
+        void WalkRuns(std::size_t first, std::size_t count, MapFn&& map, UnmapFn&& unmap) const;
+
+        std::unique_ptr<Common::AddressSpaceView> host_view;
+        const Common::SharedBacking* host_view_backing = nullptr;
+        u32 changes_depth = 0;
+        std::vector<u32> changed;
+#endif
         std::array<u8*, PAGE_TABLE_NUM_ENTRIES> raw;
         std::array<MemoryRef, PAGE_TABLE_NUM_ENTRIES> refs;
         friend struct PageTable;
@@ -151,6 +192,12 @@ private:
         for (std::size_t i = 0; i < PAGE_TABLE_NUM_ENTRIES; i++) {
             pointers.raw[i] = Pointers::AdjustRawPointer(pointers.refs[i].GetPtr(), i);
         }
+#ifdef CITRA_FASTMEM
+        if (Archive::is_loading::value) {
+            pointers.ResetView();
+            pointers.ApplyToView(0, PAGE_TABLE_NUM_ENTRIES, true);
+        }
+#endif
     }
     friend class boost::serialization::access;
 };

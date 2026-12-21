@@ -28,6 +28,12 @@
 #include "core/memory.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
+#ifdef CITRA_FASTMEM
+#include <algorithm>
+#include <memory>
+#include <mutex>
+#include "common/memory_view.h"
+#endif
 
 SERIALIZE_EXPORT_IMPL(Memory::MemorySystem::BackingMemImpl<Memory::Region::FCRAM>)
 SERIALIZE_EXPORT_IMPL(Memory::MemorySystem::BackingMemImpl<Memory::Region::VRAM>)
@@ -44,10 +50,184 @@ constexpr u32 SIGSEGV = 11;
 
 namespace Memory {
 
+#ifdef CITRA_FASTMEM
+namespace {
+
+constexpr std::size_t BACKING_FCRAM = 0;
+constexpr std::size_t BACKING_VRAM = BACKING_FCRAM + FCRAM_N3DS_SIZE;
+constexpr std::size_t BACKING_N3DS = BACKING_VRAM + VRAM_SIZE;
+constexpr std::size_t BACKING_DSP = BACKING_N3DS + N3DS_EXTRA_RAM_SIZE;
+constexpr std::size_t BACKING_SIZE = BACKING_DSP + DSP_RAM_SIZE;
+constexpr std::size_t HOST_VIEW_SIZE = std::size_t{1} << 32;
+constexpr std::size_t HOST_VIEW_GUARD = 16 * 1024 * 1024;
+
+Common::SharedBacking* host_backing = nullptr;
+
+std::unique_ptr<Common::SharedBacking> MakeHostBacking() {
+    auto backing = std::make_unique<Common::SharedBacking>(BACKING_SIZE);
+    if (!backing->IsValid()) {
+        LOG_WARNING(HW_Memory, "Fastmem: 4 KiB shared memory unavailable; using page tables");
+        return nullptr;
+    }
+    LOG_INFO(HW_Memory, "Fastmem: shared emulated memory backing ready ({} bytes)", BACKING_SIZE);
+    return backing;
+}
+
+} // Anonymous namespace
+#endif
+
+class RamBlock {
+public:
+    explicit RamBlock(std::size_t size) : own(std::make_unique<u8[]>(size)), pointer(own.get()) {}
+#ifdef CITRA_FASTMEM
+    RamBlock(Common::SharedBacking* backing, std::size_t offset, std::size_t size) {
+        if (backing && backing->IsValid()) {
+            pointer = backing->Data() + offset;
+        } else {
+            own = std::make_unique<u8[]>(size);
+            pointer = own.get();
+        }
+    }
+#endif
+    [[nodiscard]] u8* get() const {
+        return pointer;
+    }
+
+private:
+    std::unique_ptr<u8[]> own;
+    u8* pointer = nullptr;
+};
+
+PageTable::PageTable() {
+    pointers.raw.fill(nullptr);
+    pointers.refs.fill(MemoryRef());
+    attributes.fill(PageType::Unmapped);
+}
+PageTable::~PageTable() = default;
+
+#ifdef CITRA_FASTMEM
+PageTable::Pointers::Pointers() {
+    if (!host_backing) {
+        return;
+    }
+    auto view = std::make_unique<Common::AddressSpaceView>(*host_backing, HOST_VIEW_SIZE,
+                                                           HOST_VIEW_GUARD);
+    if (!view->IsValid()) {
+        LOG_WARNING(HW_Memory, "Fastmem: could not reserve 4 GiB host view; using page tables");
+        return;
+    }
+    host_view = std::move(view);
+    host_view_backing = host_backing;
+}
+
+u8* PageTable::Pointers::HostView() const {
+    return host_view ? host_view->Base() : nullptr;
+}
+
+void PageTable::Pointers::BeginChanges() {
+    changes_depth++;
+}
+
+void PageTable::Pointers::EndChanges() {
+    if (changes_depth == 0 || --changes_depth != 0 || changed.empty()) {
+        return;
+    }
+    std::sort(changed.begin(), changed.end());
+    changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
+    std::size_t run_start = 0;
+    for (std::size_t i = 1; i <= changed.size(); i++) {
+        if (i == changed.size() || changed[i] != changed[i - 1] + 1) {
+            ApplyToView(changed[run_start], i - run_start);
+            run_start = i;
+        }
+    }
+    changed.clear();
+}
+
+void PageTable::Pointers::NoteChange(std::size_t idx) {
+    if (changes_depth != 0) {
+        changed.push_back(static_cast<u32>(idx));
+    } else {
+        ApplyToView(idx, 1);
+    }
+}
+
+void PageTable::Pointers::ResetView() {
+    changed.clear();
+    if (host_view) {
+        host_view->Reset();
+    }
+}
+
+void PageTable::Pointers::ApplyToView(std::size_t first, std::size_t count, bool skip_unmap) {
+    if (!host_view) {
+        return;
+    }
+    WalkRuns(
+        first, count,
+        [this](std::size_t offset, std::size_t backing_offset, std::size_t length, bool writable) {
+            host_view->Map(offset, backing_offset, length, writable);
+        },
+        [this, skip_unmap](std::size_t offset, std::size_t length) {
+            if (!skip_unmap) {
+                host_view->Unmap(offset, length);
+            }
+        });
+}
+
+template <typename MapFn, typename UnmapFn>
+void PageTable::Pointers::WalkRuns(std::size_t first, std::size_t count, MapFn&& map,
+                                   UnmapFn&& unmap) const {
+    const auto shown = [&](std::size_t idx) -> std::optional<std::size_t> {
+        const u8* raw_pointer = raw[idx];
+        if (!raw_pointer || !host_view_backing) {
+            return std::nullopt;
+        }
+        const u8* pointer = raw_pointer + (static_cast<std::uintptr_t>(idx) << CITRA_PAGE_BITS);
+        if (!host_view_backing->Contains(pointer)) {
+            return std::nullopt;
+        }
+        const std::size_t offset = static_cast<std::size_t>(pointer - host_view_backing->Data());
+        if (offset % CITRA_PAGE_SIZE != 0) {
+            return std::nullopt;
+        }
+        return offset;
+    };
+    const std::size_t end = first + count;
+    std::size_t idx = first;
+    while (idx < end) {
+        const auto start = shown(idx);
+        std::size_t pages = 1;
+        if (start) {
+            while (idx + pages < end) {
+                const auto next = shown(idx + pages);
+                if (!next || *next != *start + pages * CITRA_PAGE_SIZE) {
+                    break;
+                }
+                pages++;
+            }
+            map(idx * CITRA_PAGE_SIZE, *start, pages * CITRA_PAGE_SIZE, true);
+        } else {
+            while (idx + pages < end && !shown(idx + pages)) {
+                pages++;
+            }
+            unmap(idx * CITRA_PAGE_SIZE, pages * CITRA_PAGE_SIZE);
+        }
+        idx += pages;
+    }
+}
+#else
+PageTable::Pointers::Pointers() = default;
+#endif
+PageTable::Pointers::~Pointers() = default;
+
 void PageTable::Clear() {
     pointers.raw.fill(nullptr);
     pointers.refs.fill(MemoryRef());
     attributes.fill(PageType::Unmapped);
+#ifdef CITRA_FASTMEM
+    pointers.ResetView();
+#endif
 }
 
 class RasterizerCacheMarker {
@@ -102,10 +282,19 @@ class MemorySystem::Impl {
 public:
     // Visual Studio would try to allocate these on compile time
     // if they are std::array which would exceed the memory limit.
-    std::unique_ptr<u8[]> fcram = std::make_unique<u8[]>(Memory::FCRAM_N3DS_SIZE);
-    std::unique_ptr<u8[]> vram = std::make_unique<u8[]>(Memory::VRAM_SIZE);
-    std::unique_ptr<u8[]> n3ds_extra_ram = std::make_unique<u8[]>(Memory::N3DS_EXTRA_RAM_SIZE);
-    std::unique_ptr<u8[]> dsp_ram = std::make_unique<u8[]>(Memory::DSP_RAM_SIZE);
+#ifdef CITRA_FASTMEM
+    std::unique_ptr<Common::SharedBacking> backing = MakeHostBacking();
+    RamBlock fcram{backing.get(), BACKING_FCRAM, Memory::FCRAM_N3DS_SIZE};
+    RamBlock vram{backing.get(), BACKING_VRAM, Memory::VRAM_SIZE};
+    RamBlock n3ds_extra_ram{backing.get(), BACKING_N3DS, Memory::N3DS_EXTRA_RAM_SIZE};
+    RamBlock dsp_ram{backing.get(), BACKING_DSP, Memory::DSP_RAM_SIZE};
+    std::mutex mark_mutex;
+#else
+    RamBlock fcram{Memory::FCRAM_N3DS_SIZE};
+    RamBlock vram{Memory::VRAM_SIZE};
+    RamBlock n3ds_extra_ram{Memory::N3DS_EXTRA_RAM_SIZE};
+    RamBlock dsp_ram{Memory::DSP_RAM_SIZE};
+#endif
 
     Core::System& system;
     std::shared_ptr<PageTable> current_page_table = nullptr;
@@ -124,6 +313,9 @@ public:
     PAddr plugin_fb_address{};
 
     Impl(Core::System& system_);
+#ifdef CITRA_FASTMEM
+    ~Impl();
+#endif
 
     const u8* GetPtr(Region r) const {
         switch (r) {
@@ -472,6 +664,11 @@ MemorySystem::Impl::Impl(Core::System& system_)
       vram_mem(std::make_shared<BackingMemImpl<Region::VRAM>>(*this)),
       n3ds_extra_ram_mem(std::make_shared<BackingMemImpl<Region::N3DS>>(*this)),
       dsp_mem(std::make_shared<BackingMemImpl<Region::DSP>>(*this)) {
+#ifdef CITRA_FASTMEM
+    if (backing) {
+        host_backing = backing.get();
+    }
+#endif
     phys_regions = {{
         {&vram_mem, VRAM_PADDR, VRAM_SIZE, vram.get()},
         {&dsp_mem, DSP_RAM_PADDR, DSP_RAM_SIZE, dsp_ram.get()},
@@ -479,6 +676,14 @@ MemorySystem::Impl::Impl(Core::System& system_)
         {&n3ds_extra_ram_mem, N3DS_EXTRA_RAM_PADDR, N3DS_EXTRA_RAM_SIZE, n3ds_extra_ram.get()},
     }};
 }
+
+#ifdef CITRA_FASTMEM
+MemorySystem::Impl::~Impl() {
+    if (backing && host_backing == backing.get()) {
+        host_backing = nullptr;
+    }
+}
+#endif
 
 MemorySystem::MemorySystem(Core::System& system) : impl(std::make_unique<Impl>(system)) {}
 MemorySystem::~MemorySystem() = default;
@@ -604,23 +809,31 @@ void MemorySystem::MapPages(PageTable& page_table, u32 base, u32 size, MemoryRef
                                      FlushMode::FlushAndInvalidate);
     }
 
+#ifdef CITRA_FASTMEM
+    std::scoped_lock mark_lock{impl->mark_mutex};
+    page_table.pointers.BeginChanges();
+#endif
     u32 end = base + size;
     while (base != end) {
         ASSERT_MSG(base < PAGE_TABLE_NUM_ENTRIES, "out of range mapping at {:08X}", base);
 
-        page_table.attributes[base] = type;
-        page_table.pointers[base] = memory;
-
-        // If the memory to map is already rasterizer-cached, mark the page
+        // If the memory to map is already rasterizer-cached, mark the page without writing
+        // the temporary non-cached pointer into the host view.
         if (type == PageType::Memory && impl->cache_marker.IsCached(base * CITRA_PAGE_SIZE)) {
             page_table.attributes[base] = PageType::RasterizerCachedMemory;
             page_table.pointers[base] = nullptr;
+        } else {
+            page_table.attributes[base] = type;
+            page_table.pointers[base] = memory;
         }
 
         base += 1;
         if (memory != nullptr && memory.GetSize() > CITRA_PAGE_SIZE)
             memory += CITRA_PAGE_SIZE;
     }
+#ifdef CITRA_FASTMEM
+    page_table.pointers.EndChanges();
+#endif
 }
 
 void MemorySystem::MapMemoryRegion(PageTable& page_table, VAddr base, u32 size, MemoryRef target) {
@@ -1050,6 +1263,12 @@ void MemorySystem::RasterizerMarkRegionCached(PAddr start, u32 size, bool cached
     u32 num_pages = ((start + size - 1) >> CITRA_PAGE_BITS) - (start >> CITRA_PAGE_BITS) + 1;
     PAddr paddr = start;
 
+#ifdef CITRA_FASTMEM
+    std::scoped_lock mark_lock{impl->mark_mutex};
+    for (auto& page_table : impl->page_table_list) {
+        page_table->pointers.BeginChanges();
+    }
+#endif
     for (unsigned i = 0; i < num_pages; ++i, paddr += CITRA_PAGE_SIZE) {
         std::array<VAddr, 2> vaddrs{};
         const u32 vaddr_count = PhysicalToVirtualAddressForRasterizer(paddr, vaddrs);
@@ -1073,6 +1292,10 @@ void MemorySystem::RasterizerMarkRegionCached(PAddr start, u32 size, bool cached
                                         : PageType::RasterizerCachedMemoryWatchpoint;
                         page_table->pointers[vaddr >> CITRA_PAGE_BITS] = nullptr;
                         break;
+                    case PageType::RasterizerCachedMemory:
+                    case PageType::RasterizerCachedMemoryWatchpoint:
+                        // Already cached; repeated marks are no-ops.
+                        break;
                     default:
                         UNREACHABLE();
                     }
@@ -1095,6 +1318,10 @@ void MemorySystem::RasterizerMarkRegionCached(PAddr start, u32 size, bool cached
                         }
                         break;
                     }
+                    case PageType::Memory:
+                    case PageType::MemoryWatchpoint:
+                        // Already uncached; repeated marks are no-ops.
+                        break;
                     default:
                         UNREACHABLE();
                     }
@@ -1102,6 +1329,11 @@ void MemorySystem::RasterizerMarkRegionCached(PAddr start, u32 size, bool cached
             }
         }
     }
+#ifdef CITRA_FASTMEM
+    for (auto& page_table : impl->page_table_list) {
+        page_table->pointers.EndChanges();
+    }
+#endif
 }
 
 u8 MemorySystem::Read8(const VAddr addr) {

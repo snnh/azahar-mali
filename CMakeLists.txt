@@ -174,6 +174,60 @@ option(ENABLE_CCACHE "Use ccache to speed up subsequent builds" OFF)
 # The main target device is MediaTek Dimensity (MT6995, ARM64). Its cores support the
 # ARMv8.2 dot-product/FP16 and LSE extensions; use them for the Android arm64 build.
 option(CITRA_MTK_ARMV9 "Target ARMv9.2-A with SVE2 for MediaTek Dimensity 9300 and newer" OFF)
+# Experimental scheduling-only tuning for out-of-order Dimensity cores. This does not change
+# the ARMv8.2 ISA baseline and is intentionally disabled by default.
+option(CITRA_MTK_A720_TUNE "Tune Android arm64 scheduling for Cortex-A720" OFF)
+# Dynarmic ARM64 fastmem: map emulated memory into a per-process 4 GiB host view.
+# Enabled by default for the Android arm64 build; can be turned off with CITRA_FASTMEM=0
+# in the Gradle environment or -DCITRA_FASTMEM=OFF in CMake.
+if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
+    set(CITRA_FASTMEM_DEFAULT ON)
+else()
+    set(CITRA_FASTMEM_DEFAULT OFF)
+endif()
+option(CITRA_FASTMEM "Use Dynarmic fastmem host view (default ON for Android arm64)"
+       ${CITRA_FASTMEM_DEFAULT})
+if(CITRA_FASTMEM)
+    add_compile_definitions(CITRA_FASTMEM=1)
+endif()
+
+# Two-stage LLVM PGO support. Intended for local developer profiling builds only; default off.
+option(CITRA_PGO_GENERATE "Build with LLVM profile instrumentation" OFF)
+set(CITRA_PGO_PROFILE "" CACHE FILEPATH "Path to merged LLVM .profdata for PGO")
+set(CITRA_PGO_OUTPUT_FILE "default.profraw" CACHE STRING
+    "Default raw profile file written by an instrumented build")
+if(CITRA_PGO_GENERATE AND CITRA_PGO_PROFILE)
+    message(FATAL_ERROR "CITRA_PGO_GENERATE and CITRA_PGO_PROFILE are mutually exclusive")
+endif()
+if(CITRA_PGO_GENERATE OR CITRA_PGO_PROFILE)
+    if(NOT (CMAKE_C_COMPILER_ID MATCHES "Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
+        message(FATAL_ERROR "CITRA_PGO_GENERATE/CITRA_PGO_PROFILE require Clang")
+    endif()
+endif()
+if(CITRA_PGO_GENERATE)
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:C>:-fprofile-instr-generate=${CITRA_PGO_OUTPUT_FILE}>
+        $<$<COMPILE_LANGUAGE:CXX>:-fprofile-instr-generate=${CITRA_PGO_OUTPUT_FILE}>
+    )
+    add_link_options(-fprofile-instr-generate)
+    add_compile_definitions(CITRA_PGO_GENERATE=1)
+    message(STATUS "PGO: instrumented build, raw profile output: ${CITRA_PGO_OUTPUT_FILE}")
+endif()
+if(CITRA_PGO_PROFILE)
+    if(NOT EXISTS "${CITRA_PGO_PROFILE}")
+        message(FATAL_ERROR "CITRA_PGO_PROFILE does not exist: ${CITRA_PGO_PROFILE}")
+    endif()
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:C>:-fprofile-instr-use=${CITRA_PGO_PROFILE}>
+        $<$<COMPILE_LANGUAGE:CXX>:-fprofile-instr-use=${CITRA_PGO_PROFILE}>
+        $<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-unprofiled>
+        $<$<COMPILE_LANGUAGE:CXX>:-Wno-profile-instr-unprofiled>
+        $<$<COMPILE_LANGUAGE:C>:-Wno-profile-instr-out-of-date>
+        $<$<COMPILE_LANGUAGE:CXX>:-Wno-profile-instr-out-of-date>
+    )
+    add_link_options(-fprofile-instr-use=${CITRA_PGO_PROFILE})
+    message(STATUS "PGO: using profile: ${CITRA_PGO_PROFILE}")
+endif()
 if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
     if(CITRA_MTK_ARMV9)
         set(CITRA_ARM64_MARCH "armv9.2-a+sve2+dotprod+fp16+lse")
@@ -184,6 +238,12 @@ if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
         $<$<COMPILE_LANGUAGE:C>:-march=${CITRA_ARM64_MARCH}>
         $<$<COMPILE_LANGUAGE:CXX>:-march=${CITRA_ARM64_MARCH}>
     )
+    if(CITRA_MTK_A720_TUNE)
+        add_compile_options(
+            $<$<COMPILE_LANGUAGE:C>:-mtune=cortex-a720>
+            $<$<COMPILE_LANGUAGE:CXX>:-mtune=cortex-a720>
+        )
+    endif()
 endif()
 
 # Handle incompatible options for libretro builds

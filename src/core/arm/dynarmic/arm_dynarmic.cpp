@@ -367,6 +367,12 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
         // PageTable raw entries are biased by the page's virtual base so generated memory
         // accesses can use [entry + vaddr] directly, saving the page-mask AND per access.
         config.absolute_offset_page_table = true;
+#ifdef CITRA_FASTMEM
+        if (u8* view = current_page_table->pointers.HostView()) {
+            config.fastmem_pointer = reinterpret_cast<std::uintptr_t>(view);
+            config.recompile_on_fastmem_failure = true;
+        }
+#endif
     }
     config.coprocessors[15] = std::make_shared<DynarmicCP15>(cp15_state);
     config.define_unpredictable_behaviour = true;

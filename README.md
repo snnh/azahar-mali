@@ -36,6 +36,17 @@ This fork focuses on MediaTek Dimensity performance and convenience improvements
 - 本分支不欢迎任何使用 Claude 模型的个人或组织以任何形式对本项目进行操作。
 - Roadmap：计划中的工作与进展将通过 [GitHub Issues](https://github.com/snnh/azahar-mali/issues) 和 [Releases](https://github.com/snnh/azahar-mali/releases) 持续更新。
 
+## Download Variants / 下载版本
+
+Android builds are available on the [Releases](https://github.com/snnh/azahar-mali/releases) page. Please choose the package that matches your device:
+
+- **Standard / 通用版**: Recommended for all supported devices. Uses the generic ARMv8.2 build.
+- **A720-tuned / A720 调度优化版**: Uses `-mtune=cortex-a720` scheduling. **Only compatible with MediaTek Dimensity 8400 and above, and Dimensity 9300 and above devices.** / **仅适配 MediaTek 天玑 8400 及以上和 9300 及以上机型。**
+
+If you are unsure which package to choose, use the Standard build. / 如果不确定该选哪个版本，建议下载通用版。
+
+Android arm64 builds enable Dynarmic fastmem by default. To build without it, set `CITRA_FASTMEM=0` in the Gradle environment or pass `-DCITRA_FASTMEM=OFF` to CMake. / Android arm64 构建默认启用 Dynarmic fastmem；如需关闭，请在 Gradle 环境设置 `CITRA_FASTMEM=0`，或在 CMake 配置时传入 `-DCITRA_FASTMEM=OFF`。
+
 # Installation
 
 ### Windows

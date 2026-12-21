@@ -76,6 +76,10 @@
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
 
+#ifdef CITRA_PGO_GENERATE
+extern "C" int __llvm_profile_write_file(void);
+#endif
+
 namespace {
 
 ANativeWindow* s_surface;
@@ -1061,6 +1065,10 @@ void Java_org_citra_citra_1emu_NativeLibrary_run__Ljava_lang_String_2(JNIEnv* en
     }
 
     const Core::System::ResultStatus result{RunCitra(path)};
+#ifdef CITRA_PGO_GENERATE
+    __llvm_profile_write_file();
+    LOG_INFO(Frontend, "PGO profile data written");
+#endif
     if (result != Core::System::ResultStatus::Success) {
         env->CallStaticVoidMethod(IDCache::GetNativeLibraryClass(),
                                   IDCache::GetExitEmulationActivity(), static_cast<int>(result));

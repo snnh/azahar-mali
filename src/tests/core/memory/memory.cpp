@@ -8,6 +8,37 @@
 #include "core/hle/kernel/process.h"
 #include "core/memory.h"
 
+#ifdef CITRA_FASTMEM
+TEST_CASE("memory.PageTableHostViewAliasesPhysicalMemory", "[core][memory]") {
+    Core::Timing timing(1, 100);
+    Core::System system;
+    Memory::MemorySystem memory{system};
+    auto table = std::make_unique<Memory::PageTable>();
+
+    u8* view = table->pointers.HostView();
+    if (!view) {
+        return; // Host view unavailable on this host/device.
+    }
+    u8* backing = memory.GetPhysicalPointer(Memory::FCRAM_PADDR);
+    REQUIRE(backing != nullptr);
+
+    const std::size_t page = Memory::LINEAR_HEAP_VADDR >> Memory::CITRA_PAGE_BITS;
+    table->pointers.BeginChanges();
+    table->pointers[page] = memory.GetPhysicalRef(Memory::FCRAM_PADDR);
+    table->pointers.EndChanges();
+
+    view[Memory::LINEAR_HEAP_VADDR + 10] = 0x5A;
+    REQUIRE(backing[10] == 0x5A);
+    view[Memory::LINEAR_HEAP_VADDR + 16] = 0;
+
+    // Unmap and remap: the host view must follow the page-table changes.
+    table->pointers[page] = nullptr;
+    table->pointers[page] = memory.GetPhysicalRef(Memory::FCRAM_PADDR);
+    REQUIRE(view[Memory::LINEAR_HEAP_VADDR + 10] == 0x5A);
+    table->pointers[page] = nullptr;
+}
+#endif
+
 TEST_CASE("memory.IsValidVirtualAddress", "[core][memory]") {
     Core::Timing timing(1, 100);
     Core::System system;
