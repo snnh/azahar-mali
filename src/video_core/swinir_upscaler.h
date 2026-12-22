@@ -57,10 +57,11 @@ public:
         return busy_.load(std::memory_order_acquire);
     }
 
-    /// Replaces the pending frame with a copy of the supplied RGBA image.
-    /// Only the latest submitted frame is kept, and only one inference runs at
-    /// a time. The tag is returned with the matching output.
-    void SubmitFrame(u32 tag, const u8* rgba, u32 width, u32 height);
+    /// Replaces the pending frame with the supplied RGBA image, taking
+    /// ownership of the buffer. Only the latest submitted frame is kept, and
+    /// only one inference runs at a time. The tag is returned with the
+    /// matching output.
+    void SubmitFrame(u32 tag, std::vector<u8>&& rgba, u32 width, u32 height);
 
     /// Takes a newly completed output, if any. The caller keeps the previous
     /// output otherwise.
@@ -113,6 +114,7 @@ private:
     u64 generation_ = 0;
 
     std::unique_ptr<NcnnState> ncnn_state_;
+    std::vector<std::shared_ptr<std::vector<u8>>> output_pool_;
     u64 call_count_ = 0;
     u64 total_us_ = 0;
 #endif

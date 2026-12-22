@@ -31,6 +31,7 @@ struct NcnnState {
     std::vector<u8> model_param;
     std::vector<u8> model_bin;
     std::vector<float> mask_data;
+    std::vector<float> input_planes;
 };
 #endif
 
@@ -157,9 +158,10 @@ void SwinIRUpscaler::Unload() {
 #endif
 }
 
-void SwinIRUpscaler::SubmitFrame(u32 tag, const u8* rgba, u32 width, u32 height) {
+void SwinIRUpscaler::SubmitFrame(u32 tag, std::vector<u8>&& rgba, u32 width, u32 height) {
 #ifdef ANDROID
-    if (!rgba || width != INPUT_WIDTH || (height != 320 && height != INPUT_HEIGHT)) {
+    if (width != INPUT_WIDTH || (height != 320 && height != INPUT_HEIGHT) ||
+        rgba.size() != static_cast<std::size_t>(width) * height * 4) {
         return;
     }
     std::lock_guard lock(mutex_);
@@ -170,7 +172,7 @@ void SwinIRUpscaler::SubmitFrame(u32 tag, const u8* rgba, u32 width, u32 height)
     frame->tag = tag;
     frame->width = width;
     frame->height = height;
-    frame->rgba.assign(rgba, rgba + static_cast<std::size_t>(width) * height * 4);
+    frame->rgba = std::move(rgba);
     pending_frame_ = std::move(frame);
     has_pending_frame_ = true;
     busy_.store(true, std::memory_order_release);
@@ -278,20 +280,31 @@ void SwinIRUpscaler::WorkerMain() {
                             "SwinIR disabled: NCNN/Vulkan model load failed");
             }
         } else if (frame) {
-            std::vector<u8> output;
+            std::shared_ptr<std::vector<u8>> output;
+            for (auto& candidate : output_pool_) {
+                if (candidate.use_count() == 1) {
+                    output = candidate;
+                    break;
+                }
+            }
+            if (!output) {
+                output = std::make_shared<std::vector<u8>>();
+                if (output_pool_.size() < 4) {
+                    output_pool_.push_back(output);
+                }
+            }
             u32 out_width = 0;
             u32 out_height = 0;
             const bool ok = ready_.load(std::memory_order_acquire) &&
-                            UpscaleInternal(frame->rgba.data(), frame->width, frame->height, output,
+                            UpscaleInternal(frame->rgba.data(), frame->width, frame->height, *output,
                                             out_width, out_height);
             if (ok) {
-                auto shared = std::make_shared<std::vector<u8>>(std::move(output));
                 std::lock_guard lock(mutex_);
                 if (generation_ == task_generation && !unload_requested_) {
                     latest_output_.tag = frame->tag;
                     latest_output_.width = out_width;
                     latest_output_.height = out_height;
-                    latest_output_.rgba = std::move(shared);
+                    latest_output_.rgba = output;
                     latest_output_.sequence = ++output_sequence_;
                     has_new_output_ = true;
                 }
@@ -323,6 +336,7 @@ void SwinIRUpscaler::ResetInternal() {
         ncnn_state_->mask_data.clear();
         ncnn_state_->mask_data.shrink_to_fit();
     }
+    output_pool_.clear();
     call_count_ = 0;
     total_us_ = 0;
     ready_.store(false, std::memory_order_release);
@@ -372,6 +386,7 @@ bool SwinIRUpscaler::LoadModelInternal(std::vector<u8>&& param_data,
     ncnn_state_ = std::make_unique<NcnnState>();
     ncnn_state_->model_param = std::move(param_data);
     ncnn_state_->model_bin = std::move(bin_data);
+    ncnn_state_->input_planes.resize(static_cast<std::size_t>(INPUT_WIDTH) * INPUT_HEIGHT * 3);
 
     ncnn_state_->net.opt.use_vulkan_compute = true;
     ncnn_state_->net.opt.use_fp16_packed = gpu.fp16_packed;
@@ -448,23 +463,26 @@ bool SwinIRUpscaler::UpscaleInternal(const u8* rgba, u32 width, u32 height,
 
     const auto start = std::chrono::steady_clock::now();
     ncnn::Mat input(static_cast<int>(INPUT_WIDTH), static_cast<int>(INPUT_HEIGHT), 3,
-                    static_cast<std::size_t>(4u), static_cast<ncnn::Allocator*>(nullptr));
+                    ncnn_state_->input_planes.data(), 4u);
     if (input.empty()) {
         LOG_ERROR(Render_Vulkan, "SwinIR failed to allocate NCNN input");
         return false;
     }
+    constexpr f32 INV255 = 1.0f / 255.0f;
     float* r_plane = input.channel(0);
     float* g_plane = input.channel(1);
     float* b_plane = input.channel(2);
     for (u32 y = 0; y < INPUT_HEIGHT; ++y) {
         const u32 src_y = y < height ? y : height - 1;
         const u8* src_row = rgba + static_cast<std::size_t>(src_y) * width * 4;
+        float* r_row = r_plane + static_cast<std::size_t>(y) * INPUT_WIDTH;
+        float* g_row = g_plane + static_cast<std::size_t>(y) * INPUT_WIDTH;
+        float* b_row = b_plane + static_cast<std::size_t>(y) * INPUT_WIDTH;
         for (u32 x = 0; x < INPUT_WIDTH; ++x) {
             const u8* px = src_row + static_cast<std::size_t>(x) * 4;
-            const u32 index = y * INPUT_WIDTH + x;
-            r_plane[index] = px[0] / 255.0f;
-            g_plane[index] = px[1] / 255.0f;
-            b_plane[index] = px[2] / 255.0f;
+            r_row[x] = px[0] * INV255;
+            g_row[x] = px[1] * INV255;
+            b_row[x] = px[2] * INV255;
         }
     }
 
@@ -494,13 +512,19 @@ bool SwinIRUpscaler::UpscaleInternal(const u8* rgba, u32 width, u32 height,
     const float* out_g = out.channel(1);
     const float* out_b = out.channel(2);
     const u32 out_stride = INPUT_WIDTH * SCALE;
+    const auto to_u8 = [](f32 value) -> u8 {
+        return static_cast<u8>(std::clamp(value * 255.0f + 0.5f, 0.0f, 255.0f));
+    };
     for (u32 y = 0; y < out_height; ++y) {
+        const float* r_row = out_r + static_cast<std::size_t>(y) * out_stride;
+        const float* g_row = out_g + static_cast<std::size_t>(y) * out_stride;
+        const float* b_row = out_b + static_cast<std::size_t>(y) * out_stride;
+        u8* dst_row = output.data() + static_cast<std::size_t>(y) * out_width * 4;
         for (u32 x = 0; x < out_width; ++x) {
-            const u32 src_index = y * out_stride + x;
-            u8* dst = output.data() + (static_cast<std::size_t>(y) * out_width + x) * 4;
-            dst[0] = static_cast<u8>(std::clamp(std::lround(out_r[src_index] * 255.0f), 0L, 255L));
-            dst[1] = static_cast<u8>(std::clamp(std::lround(out_g[src_index] * 255.0f), 0L, 255L));
-            dst[2] = static_cast<u8>(std::clamp(std::lround(out_b[src_index] * 255.0f), 0L, 255L));
+            u8* dst = dst_row + static_cast<std::size_t>(x) * 4;
+            dst[0] = to_u8(r_row[x]);
+            dst[1] = to_u8(g_row[x]);
+            dst[2] = to_u8(b_row[x]);
             dst[3] = 255;
         }
     }

@@ -794,9 +794,6 @@ bool RendererVulkan::FinishAiReadback(u32& screen_id, std::vector<u8>& rgba, u32
         vmaInvalidateAllocation(instance.GetAllocator(), slot.allocation, 0, raw_size);
         if (gpu_downsampled) {
             rgba.assign(raw, raw + out_width * out_height * 4);
-            for (std::size_t i = 3; i < rgba.size(); i += 4) {
-                rgba[i] = 255;
-            }
         } else {
             rgba = DownsampleScreenRGBA(raw, src_width, src_height, source_format, out_width,
                                         out_height);
@@ -1177,7 +1174,7 @@ void RendererVulkan::ApplySwinIR() {
         u32 finished_height = 0;
         if (FinishAiReadback(finished_screen, finished_rgba, finished_width, finished_height)) {
             if (screen_eligible(finished_screen) && !upscaler.IsBusy() && upscaler.IsReady()) {
-                upscaler.SubmitFrame(finished_screen, finished_rgba.data(), finished_width,
+                upscaler.SubmitFrame(finished_screen, std::move(finished_rgba), finished_width,
                                      finished_height);
             }
         }
@@ -2267,34 +2264,14 @@ void RendererVulkan::RenderScreenshotWithStagingCopy() {
     const u32 width = layout.width;
     const u32 height = layout.height;
 
-    const vk::BufferCreateInfo staging_buffer_info = {
-        .size = width * height * 4,
-        .usage = vk::BufferUsageFlagBits::eTransferDst,
-    };
-
-    const VmaAllocationCreateInfo alloc_create_info = {
-        .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT |
-                 VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
-        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-        .requiredFlags = 0,
-        .preferredFlags = 0,
-        .pool = VK_NULL_HANDLE,
-        .pUserData = nullptr,
-    };
-
-    VkBuffer unsafe_buffer{};
-    VmaAllocation allocation{};
-    VmaAllocationInfo alloc_info;
-    VkBufferCreateInfo unsafe_buffer_info = static_cast<VkBufferCreateInfo>(staging_buffer_info);
-
-    VkResult result = vmaCreateBuffer(instance.GetAllocator(), &unsafe_buffer_info,
-                                      &alloc_create_info, &unsafe_buffer, &allocation, &alloc_info);
-    if (result != VK_SUCCESS) [[unlikely]] {
-        LOG_CRITICAL(Render_Vulkan, "Failed allocating texture with error {}", result);
+    const std::size_t staging_size = static_cast<std::size_t>(width) * height * 4;
+    const auto slot_index = AcquireAiStagingSlot(staging_size);
+    if (!slot_index) [[unlikely]] {
+        LOG_CRITICAL(Render_Vulkan, "Failed allocating screenshot staging buffer");
         UNREACHABLE();
     }
-
-    vk::Buffer staging_buffer{unsafe_buffer};
+    auto& staging_slot = ai_staging_slots[*slot_index];
+    const vk::Buffer staging_buffer = staging_slot.buffer;
 
     Frame frame{};
     main_present_window.RecreateFrame(&frame, width, height);
@@ -2369,7 +2346,8 @@ void RendererVulkan::RenderScreenshotWithStagingCopy() {
     scheduler.Finish();
 
     // Copy backing image data to the QImage screenshot buffer
-    std::memcpy(settings.screenshot_bits, alloc_info.pMappedData, staging_buffer_info.size);
+    vmaInvalidateAllocation(instance.GetAllocator(), staging_slot.allocation, 0, staging_size);
+    std::memcpy(settings.screenshot_bits, staging_slot.mapped, staging_size);
 
     // QImage::Format_RGB32 expects BGRA byte order. If the swapchain format is RGBA,
     // swap R and B channels so the screenshot colors are correct.
@@ -2380,8 +2358,10 @@ void RendererVulkan::RenderScreenshotWithStagingCopy() {
         }
     }
 
+    staging_slot.in_use = false;
+    staging_slot.tick = 0;
+
     // Destroy allocated resources
-    vmaDestroyBuffer(instance.GetAllocator(), staging_buffer, allocation);
     vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
     device.destroyFramebuffer(frame.framebuffer);
     device.destroyImageView(frame.image_view);
