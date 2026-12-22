@@ -82,6 +82,12 @@ public:
         on_dispatch = std::move(func);
     }
 
+    /// Returns true while the on_submit callback is running (a nested submission must not be
+    /// started from inside it).
+    [[nodiscard]] bool IsSubmitting() const noexcept {
+        return in_submit;
+    }
+
     /// Returns the current command buffer tick.
     [[nodiscard]] u64 CurrentTick() const noexcept {
         return master_semaphore->CurrentTick();
@@ -208,6 +214,7 @@ private:
     std::condition_variable_any event_cv;
     std::jthread worker_thread;
     bool use_worker_thread;
+    bool in_submit = false;
 };
 
 } // namespace Vulkan

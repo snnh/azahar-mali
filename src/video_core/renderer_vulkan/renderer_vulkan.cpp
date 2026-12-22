@@ -1119,6 +1119,30 @@ void RendererVulkan::ApplySwinIR() {
             slot.tick = ai_readback.tick;
             ai_readback.active = false;
         }
+        bool has_ai_textures = false;
+        for (const auto& info : ai_textures) {
+            if (info.image || info.image_view) {
+                has_ai_textures = true;
+                break;
+            }
+        }
+        if (has_ai_textures) {
+            scheduler.Finish();
+            const vk::Device device = instance.GetDevice();
+            for (auto& info : ai_textures) {
+                if (info.image_view) {
+                    device.destroyImageView(info.image_view);
+                    info.image_view = nullptr;
+                }
+                if (info.image) {
+                    vmaDestroyImage(instance.GetAllocator(), info.image, info.allocation);
+                    info.image = nullptr;
+                    info.allocation = VK_NULL_HANDLE;
+                }
+                info.width = 0;
+                info.height = 0;
+            }
+        }
         return;
     }
     auto& upscaler = VideoCore::SwinIRUpscaler::Instance();
@@ -1127,6 +1151,12 @@ void RendererVulkan::ApplySwinIR() {
             ai_unavailable_logged = true;
             LOG_WARNING(Render_Vulkan,
                         "SwinIR selected but the model is not loaded yet; using linear present");
+        }
+        if (ai_readback.active) {
+            // Release the staging slot safely once the pending GPU copy completes.
+            auto& slot = ai_staging_slots[ai_readback.slot];
+            slot.tick = ai_readback.tick;
+            ai_readback.active = false;
         }
         return;
     }
@@ -2266,12 +2296,43 @@ void RendererVulkan::RenderScreenshotWithStagingCopy() {
 
     const std::size_t staging_size = static_cast<std::size_t>(width) * height * 4;
     const auto slot_index = AcquireAiStagingSlot(staging_size);
-    if (!slot_index) [[unlikely]] {
-        LOG_CRITICAL(Render_Vulkan, "Failed allocating screenshot staging buffer");
-        UNREACHABLE();
+    AiStagingSlot* pooled_slot = slot_index ? &ai_staging_slots[*slot_index] : nullptr;
+    vk::Buffer staging_buffer{};
+    VmaAllocation staging_allocation = VK_NULL_HANDLE;
+    VmaAllocationInfo staging_alloc_info{};
+    void* staging_mapped = nullptr;
+    if (pooled_slot) {
+        staging_buffer = pooled_slot->buffer;
+        staging_allocation = pooled_slot->allocation;
+        staging_mapped = pooled_slot->mapped;
+    } else {
+        const vk::BufferCreateInfo staging_buffer_info = {
+            .size = staging_size,
+            .usage = vk::BufferUsageFlagBits::eTransferDst,
+        };
+        const VmaAllocationCreateInfo alloc_create_info = {
+            .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT |
+                     VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                     VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+            .requiredFlags = 0,
+            .preferredFlags = 0,
+            .pool = VK_NULL_HANDLE,
+            .pUserData = nullptr,
+        };
+        VkBuffer unsafe_buffer{};
+        VkBufferCreateInfo unsafe_buffer_info = static_cast<VkBufferCreateInfo>(staging_buffer_info);
+        const VkResult result = vmaCreateBuffer(instance.GetAllocator(), &unsafe_buffer_info,
+                                                &alloc_create_info, &unsafe_buffer,
+                                                &staging_allocation, &staging_alloc_info);
+        if (result != VK_SUCCESS) [[unlikely]] {
+            LOG_CRITICAL(Render_Vulkan, "Failed allocating screenshot staging buffer: {}",
+                         result);
+            return;
+        }
+        staging_buffer = vk::Buffer{unsafe_buffer};
+        staging_mapped = staging_alloc_info.pMappedData;
     }
-    auto& staging_slot = ai_staging_slots[*slot_index];
-    const vk::Buffer staging_buffer = staging_slot.buffer;
 
     Frame frame{};
     main_present_window.RecreateFrame(&frame, width, height);
@@ -2346,8 +2407,12 @@ void RendererVulkan::RenderScreenshotWithStagingCopy() {
     scheduler.Finish();
 
     // Copy backing image data to the QImage screenshot buffer
-    vmaInvalidateAllocation(instance.GetAllocator(), staging_slot.allocation, 0, staging_size);
-    std::memcpy(settings.screenshot_bits, staging_slot.mapped, staging_size);
+    vmaInvalidateAllocation(instance.GetAllocator(), staging_allocation, 0, staging_size);
+    if (staging_mapped) {
+        std::memcpy(settings.screenshot_bits, staging_mapped, staging_size);
+    } else {
+        LOG_ERROR(Render_Vulkan, "Screenshot staging buffer is not mapped");
+    }
 
     // QImage::Format_RGB32 expects BGRA byte order. If the swapchain format is RGBA,
     // swap R and B channels so the screenshot colors are correct.
@@ -2358,8 +2423,12 @@ void RendererVulkan::RenderScreenshotWithStagingCopy() {
         }
     }
 
-    staging_slot.in_use = false;
-    staging_slot.tick = 0;
+    if (pooled_slot) {
+        pooled_slot->in_use = false;
+        pooled_slot->tick = 0;
+    } else {
+        vmaDestroyBuffer(instance.GetAllocator(), staging_buffer, staging_allocation);
+    }
 
     // Destroy allocated resources
     vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);

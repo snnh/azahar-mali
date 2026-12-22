@@ -1050,7 +1050,7 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
     const u32 normal_offset = Common::AlignUp(base_size, 16);
     const u32 total_size = normal_offset + normal_size;
 
-    const auto [mapped, buffer_offset, invalidate] = runtime.upload_buffer.Map(total_size, 0);
+    const auto [mapped, buffer_offset, invalidate] = runtime.upload_buffer.Map(total_size, 16);
     std::memcpy(mapped, color->data.data(), base_size);
     if (normal && normal_size > 0) {
         std::memcpy(mapped + normal_offset, normal->data.data(), normal_size);
@@ -1114,7 +1114,7 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
     };
 
     record_upload(Type::Base, 0);
-    if (normal) {
+    if (normal && normal_size > 0) {
         record_upload(Type::Custom, normal_offset);
     }
 }
@@ -1369,8 +1369,11 @@ bool Surface::MakeStorageCapable(bool r32_view) {
     }
 
     runtime.renderpass_cache.EndRendering();
-    // Retire/finish work that may reference the old images before replacing them.
-    scheduler.Finish();
+    // Preserve any unresolved MSAA writes before replacing the MSAA image.
+    if (sample_count > 1 && msaa_resolve_dirty &&
+        Aspect() == vk::ImageAspectFlagBits::eColor) {
+        runtime.blit_helper.ResolveTexture(*this);
+    }
 
     const vk::ImageUsageFlags new_usage = image_usage | vk::ImageUsageFlagBits::eStorage;
     const vk::ImageCreateFlags new_flags =

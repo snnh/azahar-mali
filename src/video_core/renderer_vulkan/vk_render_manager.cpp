@@ -132,7 +132,11 @@ void RenderManager::EndRendering() {
     // The Mali guide recommends flushing at the end of each major renderpass
     // Testing has shown this has a significant effect on rendering performance
     if (num_draws > MinDrawsToFlush && instance.ShouldFlush()) {
-        scheduler.Flush();
+        // EndRendering can run from Scheduler::on_submit while a submission is being prepared;
+        // submitting again there would nest SubmitExecution and break timeline tick ordering.
+        if (!scheduler.IsSubmitting()) {
+            scheduler.Flush();
+        }
         num_draws = 0;
     }
 }

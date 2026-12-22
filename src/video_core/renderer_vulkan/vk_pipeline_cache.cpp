@@ -448,7 +448,9 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
 
     const bool is_dirty = scheduler.IsStateDirty(StateFlags::Pipeline);
     const bool pipeline_dirty = (current_pipeline != pipeline) || is_dirty;
-    const bool bind_descriptors = is_dirty || !descriptor_sets_bound ||
+    const bool bind_descriptors = is_dirty ||
+                                  scheduler.IsStateDirty(StateFlags::DescriptorSets) ||
+                                  !descriptor_sets_bound ||
                                   bound_descriptor_sets != last_bound_descriptor_sets ||
                                   offsets != last_bound_offsets;
     scheduler.Record([this, is_dirty, pipeline_dirty, pipeline, bind_descriptors,
