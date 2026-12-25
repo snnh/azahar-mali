@@ -37,6 +37,15 @@ if (BSD STREQUAL "OpenBSD")
     add_link_options(-z wxneeded)
 endif()
 
+# Strip the build machine's absolute paths from __FILE__ and debug info so release artifacts do
+# not embed local directory layout.
+if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    add_compile_options(-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.)
+    if (NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+        add_compile_options(-ffile-prefix-map=${CMAKE_BINARY_DIR}=build)
+    endif()
+endif()
+
 option(ENABLE_LIBRETRO "Build as a LibRetro core" OFF)
 
 # Some submodules like to pick their own default build type if not specified.
