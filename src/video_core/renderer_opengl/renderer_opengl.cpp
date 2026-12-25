@@ -118,7 +118,7 @@ void RendererOpenGL::SwapBuffers() {
 #ifdef ANDROID
     // On Android, if secondary_window is defined at all,
     // it means we have a second display
-    if (secondary_window) {
+    if (secondary_window && secondary_window->IsSecondaryDisplayActive()) {
         if (present_to_screen) {
             const auto& secondary_layout = secondary_window->GetFramebufferLayout();
             RenderToMailbox(secondary_layout, secondary_window->mailbox, false);
@@ -203,6 +203,9 @@ void RendererOpenGL::RenderScreenshot() {
 void RendererOpenGL::PrepareRendertarget() {
     const auto& framebuffer_config = pica.regs.framebuffer_config;
     const auto& regs_lcd = pica.regs_lcd;
+    const bool mono_top = render_window.GetFramebufferLayout().render_3d_mode ==
+                          Settings::StereoRenderOption::Off;
+    const u32 mono_eye = static_cast<u32>(Settings::values.mono_render_option.GetValue());
     for (u32 i = 0; i < 3; i++) {
         const u32 fb_id = i == 2 ? 1 : 0;
         const auto& framebuffer = framebuffer_config[fb_id];
@@ -213,6 +216,14 @@ void RendererOpenGL::PrepareRendertarget() {
             ConfigureFramebufferTexture(texture, framebuffer);
         }
 
+        if (mono_top && i < 2 && i != mono_eye) {
+            screen_infos[i].display_texture = texture.resource.handle;
+            screen_infos[i].display_texcoords = {0.f, 0.f, 1.f, 1.f};
+            continue;
+        }
+
+        screen_infos[i].source_width = 0;
+        screen_infos[i].source_height = 0;
         const auto color_fill = fb_id == 0 ? regs_lcd.color_fill_top : regs_lcd.color_fill_bottom;
         if (color_fill.is_enabled) {
             FillScreen(color_fill.AsVector(), screen_infos[i], fill_textures[i]);
@@ -597,11 +608,16 @@ void RendererOpenGL::DrawSingleScreen(const ScreenInfo& screen_info, float x, fl
     }
 
     const u32 scale_factor = GetResolutionScaleFactor();
+    const u32 source_width = screen_info.source_width != 0
+                                 ? screen_info.source_width
+                                 : screen_info.texture.width * scale_factor;
+    const u32 source_height = screen_info.source_height != 0
+                                  ? screen_info.source_height
+                                  : screen_info.texture.height * scale_factor;
     const GLuint sampler = samplers[Settings::values.filter_mode.GetValue()].handle;
-    glUniform4f(uniform_i_resolution, static_cast<float>(screen_info.texture.width * scale_factor),
-                static_cast<float>(screen_info.texture.height * scale_factor),
-                1.0f / static_cast<float>(screen_info.texture.width * scale_factor),
-                1.0f / static_cast<float>(screen_info.texture.height * scale_factor));
+    glUniform4f(uniform_i_resolution, static_cast<float>(source_width),
+                static_cast<float>(source_height), 1.0f / static_cast<float>(source_width),
+                1.0f / static_cast<float>(source_height));
     glUniform4f(uniform_o_resolution, h, w, 1.0f / h, 1.0f / w);
     state.texture_units[0].texture_2d = screen_info.display_texture;
     state.texture_units[0].sampler = sampler;
@@ -667,12 +683,16 @@ void RendererOpenGL::DrawSingleScreenStereo(const ScreenInfo& screen_info_l,
     }
 
     const u32 scale_factor = GetResolutionScaleFactor();
+    const u32 source_width = screen_info_l.source_width != 0
+                                 ? screen_info_l.source_width
+                                 : screen_info_l.texture.width * scale_factor;
+    const u32 source_height = screen_info_l.source_height != 0
+                                  ? screen_info_l.source_height
+                                  : screen_info_l.texture.height * scale_factor;
     const GLuint sampler = samplers[Settings::values.filter_mode.GetValue()].handle;
-    glUniform4f(uniform_i_resolution,
-                static_cast<float>(screen_info_l.texture.width * scale_factor),
-                static_cast<float>(screen_info_l.texture.height * scale_factor),
-                1.0f / static_cast<float>(screen_info_l.texture.width * scale_factor),
-                1.0f / static_cast<float>(screen_info_l.texture.height * scale_factor));
+    glUniform4f(uniform_i_resolution, static_cast<float>(source_width),
+                static_cast<float>(source_height), 1.0f / static_cast<float>(source_width),
+                1.0f / static_cast<float>(source_height));
     glUniform4f(uniform_o_resolution, h, w, 1.0f / h, 1.0f / w);
     state.texture_units[0].texture_2d = screen_info_l.display_texture;
     state.texture_units[1].texture_2d = screen_info_r.display_texture;

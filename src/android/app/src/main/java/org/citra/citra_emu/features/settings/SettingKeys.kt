@@ -43,11 +43,13 @@ object SettingKeys {
     external fun use_disk_shader_cache(): String
     external fun shaders_accurate_mul(): String
     external fun shaders_fast_precision(): String
+    external fun fragment_shading_rate(): String
     external fun use_vsync(): String
     external fun use_limit_frames_ahead_of_gpu(): String
     external fun use_skip_duplicate_frames(): String
     external fun use_shader_jit(): String
     external fun resolution_factor(): String
+    external fun bottom_resolution_factor(): String
     external fun frame_limit(): String
     external fun turbo_limit(): String
     external fun texture_filter(): String

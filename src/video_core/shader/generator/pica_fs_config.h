@@ -407,7 +407,7 @@ static_assert(std::has_unique_object_representations_v<UserConfig>);
 
 struct FSConfig {
     explicit FSConfig(const Pica::RegsInternal& regs, bool normalize = true,
-                      bool store_color_format = false);
+                      bool store_color_format = false, bool host_scissor = false);
 
     void Normalize();
 

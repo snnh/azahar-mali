@@ -950,7 +950,7 @@
     <string name="zimbabwe">辛巴威</string>
     <string name="azerbaijan">亞塞拜然</string>
     <string name="mauritania">茅利塔尼亞</string>
-    <string name="mali">馬裡</string>
+    <string name="mali">Mali</string>
     <string name="niger">尼日</string>
     <string name="chad">查德</string>
     <string name="sudan">蘇丹</string>
@@ -1135,4 +1135,22 @@
     <string name="shaders_fast_precision">快速精度</string>
     <string name="shaders_fast_precision_description">在著色器中使用降低的精度，以換取更好的吞吐量和能效。在高解析度縮放時有助於提升效能。</string>
     <string name="sound_output_mode_surround_description">注意：環繞聲輸出比立體聲或單聲道消耗更多處理能力。</string>
+    <string name="fragment_shading_rate">可變速率著色 (VRS)</string>
+    <string name="fragment_shading_rate_description">在支援的 Mali GPU 上，當內部分辨率達到 4x 及以上時使用硬體 2x2 可變速率著色。可顯著降低高解析度下的片元著色開銷並提升效能，內部紋理細節會略微變軟。關閉後保持逐像素精確著色。</string>
+    <string name="gpu_tier_check">偵測 GPU 能力檔位</string>
+    <string name="gpu_tier_check_description">偵測目前 Vulkan 驅動程式支援的能力，並顯示裝置屬於 Legacy、Modern 還是 Next 檔。Universal 通用包會在執行時自動選擇檔位；此偵測不會修改設定或啟動遊戲。</string>
+    <string name="gpu_tier_not_detected">點擊偵測</string>
+    <string name="gpu_tier_legacy">Legacy</string>
+    <string name="gpu_tier_modern">Modern</string>
+    <string name="gpu_tier_next">Next</string>
+    <string name="gpu_tier_unknown">未知</string>
+    <string name="gpu_tier_supported">支援</string>
+    <string name="gpu_tier_not_supported">不支援</string>
+    <string name="gpu_tier_detection_result_title">GPU 能力檔位</string>
+    <string name="gpu_tier_detection_result_message">偵測結果：%1$s\n2x2 VRS：%2$s\n片段著色器重心座標：%3$s\n建置檔位：%4$s</string>
+    <string name="gpu_tier_probe_failed">偵測失敗：無法在該裝置上初始化 Vulkan。</string>
+    <string name="gpu_tier_build_universal">Universal（自動偵測）</string>
+    <string name="gpu_tier_build_legacy">Legacy</string>
+    <string name="gpu_tier_build_modern">Modern</string>
+    <string name="gpu_tier_build_next">Next</string>
 </resources>

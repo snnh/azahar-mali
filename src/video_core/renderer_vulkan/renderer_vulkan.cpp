@@ -10,6 +10,7 @@
 #include "common/microprofile.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/frame_waits.h"
 #include "core/frontend/emu_window.h"
 #include "video_core/gpu.h"
 #include "video_core/pica/pica_core.h"
@@ -219,10 +220,9 @@ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
     BuildPipelines();
     ReloadPipeline(render_window.GetFramebufferLayout().render_3d_mode);
     CreateScreenTextures();
-    if (secondary_window) {
-        secondary_present_window_ptr = std::make_unique<PresentWindow>(
-            *secondary_window, instance, scheduler, IsLowRefreshRate());
-    }
+    // The secondary PresentWindow (including its swapchain and present thread) is created lazily
+    // in SwapBuffers only while a real secondary display is active. HiddenDisplay is a 64x64
+    // compatibility surface and must not allocate a swapchain when presentation is inactive.
 }
 
 RendererVulkan::~RendererVulkan() {
@@ -230,6 +230,13 @@ RendererVulkan::~RendererVulkan() {
     scheduler.Finish();
     main_present_window.WaitPresent();
     device.waitIdle();
+    if (scheduler.IsGpuTimingEnabled() && system.perf_stats) {
+        std::vector<std::pair<u64, Core::GpuFrameSample>> samples;
+        scheduler.CollectGpuFrames(samples);
+        for (const auto& [frame_id, sample] : samples) {
+            system.perf_stats->RecordGpuFrame(frame_id, sample);
+        }
+    }
 
     for (auto& slot : ai_staging_slots) {
         if (slot.buffer) {
@@ -290,6 +297,9 @@ RendererVulkan::~RendererVulkan() {
 void RendererVulkan::PrepareRendertarget() {
     const auto& framebuffer_config = pica.regs.framebuffer_config;
     const auto& regs_lcd = pica.regs_lcd;
+    const bool mono_top = render_window.GetFramebufferLayout().render_3d_mode ==
+                          Settings::StereoRenderOption::Off;
+    const u32 mono_eye = static_cast<u32>(Settings::values.mono_render_option.GetValue());
     for (u32 i = 0; i < 3; i++) {
         const u32 fb_id = i == 2 ? 1 : 0;
         const auto& framebuffer = framebuffer_config[fb_id];
@@ -302,6 +312,13 @@ void RendererVulkan::PrepareRendertarget() {
         screen_infos[i].source_format = vk::Format::eUndefined;
         screen_infos[i].source_width = 0;
         screen_infos[i].source_height = 0;
+
+        if (mono_top && i < 2 && i != mono_eye) {
+            // The unused eye is never drawn in 2D output and may be left stale by the right-eye
+            // skip; do not resolve/materialize its framebuffer.
+            screen_infos[i].image_view = texture.image_view;
+            continue;
+        }
 
         const auto color_fill = fb_id == 0 ? regs_lcd.color_fill_top : regs_lcd.color_fill_bottom;
         if (color_fill.is_enabled) {
@@ -572,7 +589,7 @@ bool RendererVulkan::StartAiReadback(u32 screen_id, const ScreenInfo& info) {
     }
     auto& slot = ai_staging_slots[*slot_index];
 
-    renderpass_cache.EndRendering();
+    renderpass_cache.EndRendering(RenderPassFlushReason::Readback);
     if (can_gpu_downsample) {
         const bool readback_layout_general = ai_readback_layout_general;
         scheduler.Record([this, image = info.source_image, src_w, src_h, width, height,
@@ -1256,7 +1273,8 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout& 
                                      sampler);
     }
 
-    renderpass_cache.EndRendering();
+    renderpass_cache.EndRendering(RenderPassFlushReason::Present);
+    present_gpu_scope = scheduler.BeginGpuScope(Core::GpuStage::Renderpass);
     scheduler.Record([this, layout, frame, present_set,
                       renderpass = main_present_window.Renderpass(),
                       index = current_pipeline](vk::CommandBuffer cmdbuf) {
@@ -1739,7 +1757,7 @@ void RendererVulkan::FillScreen(Common::Vec3<u8> color, const TextureInfo& textu
             },
     };
 
-    renderpass_cache.EndRendering();
+    renderpass_cache.EndRendering(RenderPassFlushReason::ClearTarget);
     scheduler.Record([image = texture.image, clear_color](vk::CommandBuffer cmdbuf) {
         const vk::ImageSubresourceRange range = {
             .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -1861,8 +1879,12 @@ void RendererVulkan::DrawSingleScreen(u32 screen_id, float x, float y, float w, 
     vertex_buffer.Commit(size);
 
     const u32 scale_factor = GetResolutionScaleFactor();
-    u32 source_width = screen_info.texture.width * scale_factor;
-    u32 source_height = screen_info.texture.height * scale_factor;
+    u32 source_width = screen_info.source_width != 0
+                           ? screen_info.source_width
+                           : screen_info.texture.width * scale_factor;
+    u32 source_height = screen_info.source_height != 0
+                            ? screen_info.source_height
+                            : screen_info.texture.height * scale_factor;
     if (Settings::IsSwinIRTextureFilter(Settings::values.texture_filter.GetValue()) &&
         ai_has_texture[screen_id] && ai_textures[screen_id].image_view &&
         static_cast<VkImageView>(screen_info.image_view) ==
@@ -1941,8 +1963,12 @@ void RendererVulkan::DrawSingleScreenStereo(u32 screen_id_l, u32 screen_id_r, fl
     vertex_buffer.Commit(size);
 
     const u32 scale_factor = GetResolutionScaleFactor();
-    u32 source_width = screen_info_l.texture.width * scale_factor;
-    u32 source_height = screen_info_l.texture.height * scale_factor;
+    u32 source_width = screen_info_l.source_width != 0
+                           ? screen_info_l.source_width
+                           : screen_info_l.texture.width * scale_factor;
+    u32 source_height = screen_info_l.source_height != 0
+                            ? screen_info_l.source_height
+                            : screen_info_l.texture.height * scale_factor;
     if (Settings::IsSwinIRTextureFilter(Settings::values.texture_filter.GetValue()) &&
         ai_has_texture[screen_id_l] && ai_textures[screen_id_l].image_view &&
         static_cast<VkImageView>(screen_info_l.image_view) ==
@@ -2145,6 +2171,8 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
     DrawCursor(layout);
 
     scheduler.Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRenderPass(); });
+    scheduler.EndGpuScope(present_gpu_scope);
+    present_gpu_scope = {};
 }
 
 void RendererVulkan::DrawCursor(const Layout::FramebufferLayout& layout) {
@@ -2208,6 +2236,7 @@ void RendererVulkan::DrawCursor(const Layout::FramebufferLayout& layout) {
 }
 
 void RendererVulkan::SwapBuffers() {
+    const u64 frame_id = GetCurrentFrame();
     system.perf_stats->StartSwap();
     screenRendered = false;
 #ifndef ANDROID
@@ -2220,7 +2249,7 @@ void RendererVulkan::SwapBuffers() {
 #endif
 
 #ifdef ANDROID
-    if (secondary_window) {
+    if (secondary_window && secondary_window->IsSecondaryDisplayActive()) {
         secondaryWindowEnabled = true;
     } else {
         secondaryWindowEnabled = false;
@@ -2247,7 +2276,7 @@ void RendererVulkan::SwapBuffers() {
 #endif
 
 #ifdef ANDROID
-    if (secondary_window) {
+    if (secondary_window && secondaryWindowEnabled) {
         const auto& secondary_layout = secondary_window->GetFramebufferLayout();
         if (!secondary_present_window_ptr) {
             secondary_present_window_ptr = std::make_unique<PresentWindow>(
@@ -2258,6 +2287,9 @@ void RendererVulkan::SwapBuffers() {
         secondary_window->PollEvents();
     }
 #endif
+    if (screenRendered) {
+        rasterizer.FinishDisplayAliases();
+    }
     // Submit the work of a skipped frame without waiting for the GPU.
     if (!screenRendered) {
         scheduler.Flush();
@@ -2265,6 +2297,18 @@ void RendererVulkan::SwapBuffers() {
 
     system.perf_stats->EndSwap();
     rasterizer.TickFrame();
+    if (auto* waits = scheduler.GetFrameWaits()) {
+        system.perf_stats->RecordVulkanFrame(waits->Take(), frame_id);
+    }
+    scheduler.MarkGpuFrameComplete(frame_id);
+    if (scheduler.IsGpuTimingEnabled() && system.perf_stats) {
+        std::vector<std::pair<u64, Core::GpuFrameSample>> samples;
+        scheduler.CollectGpuFrames(samples);
+        for (const auto& [sample_frame, sample] : samples) {
+            system.perf_stats->RecordGpuFrame(sample_frame, sample);
+        }
+    }
+    scheduler.SetGpuFrame(frame_id + 1);
     EndFrame();
 }
 

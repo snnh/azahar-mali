@@ -8,6 +8,7 @@
 
 #include "video_core/pica/regs_pipeline.h"
 #include "video_core/rasterizer_cache/pixel_format.h"
+#include "video_core/renderer_vulkan/vk_gpu_tier_probe.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
 namespace Frontend {
@@ -21,6 +22,16 @@ enum class CustomPixelFormat : u32;
 VK_DEFINE_HANDLE(VmaAllocator)
 
 namespace Vulkan {
+
+/// GPU capability tier used for feature-specific rendering optimizations.
+/// Legacy: baseline Vulkan path (no variable-rate shading).
+/// Modern: Mali v11+ class hardware exposing pipeline fragment shading rate.
+/// Next: newest Mali (v14/v15 / G1/G2 class) with VRS and fragment barycentric support.
+enum class GpuTier : u8 {
+    Legacy,
+    Modern,
+    Next,
+};
 
 struct FormatTraits {
     bool transfer_support = false;
@@ -101,6 +112,12 @@ public:
         return present_queue;
     }
 
+    /// Whether presentation uses a second queue from the graphics queue family. This lets
+    /// vkQueuePresentKHR block without serializing command submission on the graphics queue.
+    bool HasDedicatedPresentQueue() const noexcept {
+        return dedicated_present_queue;
+    }
+
     /// Returns true when a known debugging tool is attached.
     bool HasDebuggingToolAttached() const {
         return has_renderdoc || has_nsight_graphics;
@@ -134,6 +151,11 @@ public:
     /// Returns true when VK_KHR_timeline_semaphore is supported
     bool IsTimelineSemaphoreSupported() const {
         return timeline_semaphores;
+    }
+
+    /// Returns true when attachment storeOp NONE is supported (VK_EXT/KHR_load_store_op_none)
+    bool IsLoadStoreOpNoneSupported() const noexcept {
+        return load_store_op_none;
     }
 
     /// Returns true when VK_EXT_extended_dynamic_state is supported
@@ -212,6 +234,16 @@ public:
         return fragment_shader_barycentric;
     }
 
+    /// Returns the GPU capability tier selected for this device.
+    GpuTier GetGpuTier() const noexcept {
+        return gpu_tier;
+    }
+
+    /// Returns true when pipeline variable-rate shading (2x2) is available.
+    bool IsFragmentShadingRateSupported() const noexcept {
+        return fragment_shading_rate_supported;
+    }
+
     /// Returns true when VK_KHR_shader_float16_int8 is supported
     bool IsShaderFloat16Supported() const {
         return shader_float16;
@@ -242,6 +274,16 @@ public:
         return properties.apiVersion;
     }
 
+    /// Returns true for Android Arm64 Mali devices eligible for worker scheduling policies.
+    bool UseArmWorkerPolicy() const {
+#if defined(__ANDROID__) && defined(__aarch64__)
+        constexpr u32 arm_vendor_id = 0x13B5;
+        return GetVendorID() == arm_vendor_id && ApiVersion() >= VK_API_VERSION_1_2;
+#else
+        return false;
+#endif
+    }
+
     /// Returns the vendor name reported from Vulkan.
     std::string_view GetVendorName() const {
         return vendor_name;
@@ -270,6 +312,11 @@ public:
     /// Returns the minimum alignemt required for accessing host-mapped device memory
     vk::DeviceSize NonCoherentAtomSize() const {
         return properties.limits.nonCoherentAtomSize;
+    }
+
+    /// Returns the largest supported anisotropy, cached from the device limits
+    f32 MaxSamplerAnisotropy() const {
+        return properties.limits.maxSamplerAnisotropy;
     }
 
     /// Returns the maximum supported elements in a texel buffer
@@ -314,6 +361,19 @@ public:
         return min_imported_host_pointer_alignment;
     }
 
+    /// Returns true if the graphics queue family supports timestamp queries.
+    bool IsGpuTimestampSupported() const noexcept {
+        return gpu_timestamp_supported;
+    }
+
+    u32 GetGpuTimestampValidBits() const noexcept {
+        return gpu_timestamp_valid_bits;
+    }
+
+    f32 GetGpuTimestampPeriod() const noexcept {
+        return gpu_timestamp_period;
+    }
+
     /// Returns true if commands should be flushed at the end of each major renderpass
     bool ShouldFlush() const {
         return driver_id == vk::DriverIdKHR::eArmProprietary ||
@@ -344,6 +404,9 @@ protected:
     // Collects logging gpu info
     void CollectToolingInfo();
 
+    // Logs Mali feature/extension capability boundaries and optional compression queries.
+    void LogMaliCapabilities();
+
 protected:
     std::shared_ptr<Common::DynamicLibrary> library;
     vk::UniqueInstance instance;
@@ -354,9 +417,11 @@ protected:
     vk::DriverIdKHR driver_id;
     DebugCallback debug_callback;
     std::string vendor_name;
+    std::string driver_info;
     VmaAllocator allocator{};
     vk::Queue present_queue;
     vk::Queue graphics_queue;
+    bool dedicated_present_queue{};
     std::vector<vk::PhysicalDevice> physical_devices;
     FormatTraits null_traits;
     std::array<FormatTraits, VideoCore::PIXEL_FORMAT_COUNT> format_table;
@@ -378,9 +443,15 @@ protected:
     bool index_type_uint8{};
     bool null_descriptor{};
     bool fragment_shader_interlock{};
+    bool fragment_shading_rate_supported{};
+    bool gpu_timestamp_supported{};
+    u32 gpu_timestamp_valid_bits{};
+    f32 gpu_timestamp_period{};
+    GpuTier gpu_tier{GpuTier::Legacy};
     bool image_format_list{};
     bool create_renderpass2{};
     bool depth_stencil_resolve{};
+    bool load_store_op_none{};
     bool pipeline_creation_cache_control{};
     bool fragment_shader_barycentric{};
     bool shader_float16{};
@@ -389,6 +460,7 @@ protected:
     u64 min_imported_host_pointer_alignment{};
     bool layered_rendering_supported{true};
     bool tooling_info{};
+    bool image_compression_control{};
     bool debug_utils_supported{};
     bool has_nsight_graphics{};
     bool has_renderdoc{};

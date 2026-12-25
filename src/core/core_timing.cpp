@@ -108,6 +108,10 @@ void Timing::UnscheduleEvent(const TimingEventType* event_type, std::uintptr_t u
         return;
     }
     for (auto timer : timers) {
+        // Most cores have nothing scheduled, skip the scan instead of walking an empty queue.
+        if (timer->event_queue.empty()) {
+            continue;
+        }
         auto itr = std::remove_if(
             timer->event_queue.begin(), timer->event_queue.end(),
             [&](const Event& e) { return e.type == event_type && e.user_data == user_data; });
@@ -126,6 +130,9 @@ void Timing::RemoveEvent(const TimingEventType* event_type) {
         return;
     }
     for (auto timer : timers) {
+        if (timer->event_queue.empty()) {
+            continue;
+        }
         auto itr = std::remove_if(timer->event_queue.begin(), timer->event_queue.end(),
                                   [&](const Event& e) { return e.type == event_type; });
 

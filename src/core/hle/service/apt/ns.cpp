@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include "common/file_util.h"
 #include "core/core.h"
 #include "core/hle/service/am/am.h"
 #include "core/hle/service/apt/ns.h"
@@ -77,12 +78,17 @@ void RebootToTitle(Core::System& system, FS::MediaType media_type, u64 title_id,
         new_path = AM::GetTitleContentPath(media_type, title_id, 0, false, true);
     }
 
-    if (new_path.empty()) {
+    const bool exists =
+        media_type == FS::MediaType::GameCard
+            ? (new_path.empty() || FileUtil::Exists(new_path))
+            : AM::TitleContentExists(media_type, title_id, 0, false);
+    if (new_path.empty() || !exists) {
         // TODO: This can happen if the requested title is not installed. Need a way to find
         // non-installed titles in the game list.
         LOG_CRITICAL(Service_APT,
                      "Failed to find title '{:016X}' to jump to, resetting current title instead.",
                      title_id);
+        new_path.clear();
     }
 
     std::optional<u8> mem_mode_u8;

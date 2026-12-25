@@ -546,6 +546,7 @@ void ThreadManager::Reschedule() {
     // outstanding wakeup event for this thread.
     if (next == cur) {
         cpu->ClearExclusiveState();
+        cpu->SaveContext(cur->context);
         cur->last_running_ticks = cpu->GetTimer().GetTicks();
         if (cur->has_wakeup_event.exchange(false, std::memory_order_acq_rel)) {
             kernel.timing.UnscheduleEvent(ThreadWakeupEventType, cur->thread_id);

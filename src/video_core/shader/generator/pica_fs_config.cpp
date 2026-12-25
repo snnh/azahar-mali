@@ -611,9 +611,15 @@ FramebufferConfig::ColorTruncation FramebufferConfig::GetColorTruncation() const
     return result;
 }
 
-FSConfig::FSConfig(const Pica::RegsInternal& regs, bool normalize, bool store_color_format)
+FSConfig::FSConfig(const Pica::RegsInternal& regs, bool normalize, bool store_color_format,
+                   bool host_scissor)
     : framebuffer{regs, store_color_format}, texture{regs.texturing}, lighting{regs.lighting},
       proctex{regs.texturing} {
+    if (host_scissor &&
+        framebuffer.scissor_test_mode.Value() == Pica::RasterizerRegs::ScissorMode::Include) {
+        // Include-mode scissor is applied by the host scissor test instead of a fragment discard.
+        framebuffer.scissor_test_mode.Assign(Pica::RasterizerRegs::ScissorMode::Disabled);
+    }
     if (normalize) {
         Normalize();
     }

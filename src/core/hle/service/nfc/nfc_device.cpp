@@ -147,16 +147,25 @@ bool makeAmiiboFile(std::string id, std::string file_path) {
 }
 
 bool NfcDevice::LoadAmiibo(std::string filename) {
+    if (!is_initalized) {
+        LOG_ERROR(Service_NFC, "Not initialized");
+        return false;
+    }
+
+    if (device_state != DeviceState::SearchingForTag) {
+        LOG_ERROR(Service_NFC, "Application is not looking for amiibos, current state {}",
+                  device_state);
+        return false;
+    }
+
     // "@<16 hex chars>" selects a bundled Amiibo ID and synthesizes an encrypted tag on the fly;
     // "@previous" reuses the last generated tag. This is used by the in-game Amiibo database UI.
-    static EncryptedNTAG215File previous_file{};
-    static bool has_previous = false;
-    if ((filename == "@previous" && has_previous) ||
+    if ((filename == "@previous" && has_previous_generated_amiibo) ||
         (filename.size() == 17 && filename[0] == '@')) {
-        encrypted_tag.file =
-            filename == "@previous" ? previous_file : GenerateAmiibo(filename);
-        previous_file = encrypted_tag.file;
-        has_previous = true;
+        encrypted_tag.file = filename == "@previous" ? previous_generated_amiibo.file
+                                                     : GenerateAmiibo(filename);
+        previous_generated_amiibo.file = encrypted_tag.file;
+        has_previous_generated_amiibo = true;
         tag.file = {};
         amiibo_filename = filename;
         device_state = DeviceState::TagFound;
@@ -167,17 +176,6 @@ bool NfcDevice::LoadAmiibo(std::string filename) {
         tag_in_range_event->Signal();
         RescheduleTagRemoveEvent();
         return true;
-    }
-
-    if (!is_initalized) {
-        LOG_ERROR(Service_NFC, "Not initialized");
-        return false;
-    }
-
-    if (device_state != DeviceState::SearchingForTag) {
-        LOG_ERROR(Service_NFC, "Application is not looking for amiibos, current state {}",
-                  device_state);
-        return false;
     }
 
     {

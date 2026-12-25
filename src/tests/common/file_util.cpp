@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -34,7 +35,10 @@ TEST_CASE("SplitFilename83 Sanity", "[common]") {
 }
 
 TEST_CASE("DirectRomFSReader CacheReady accuracy and concurrent thread-safety", "[common]") {
-    const auto dir = std::filesystem::temp_directory_path() / "azahar_test_romfs_reader";
+    const auto unique_id =
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto dir =
+        std::filesystem::temp_directory_path() / ("azahar_test_romfs_reader_" + unique_id);
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
     const std::string path = (dir / "romfs.bin").string();

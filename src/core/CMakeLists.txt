@@ -38,6 +38,7 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     core.h
     core_timing.cpp
     core_timing.h
+    gpu_timings.h
     file_sys/archive_artic.cpp
     file_sys/archive_artic.h
     file_sys/archive_backend.cpp
@@ -484,6 +485,7 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     movie.h
     nus_download.cpp
     nus_download.h
+    frame_waits.h
     perf_stats.cpp
     perf_stats.h
     precompiled_headers.h

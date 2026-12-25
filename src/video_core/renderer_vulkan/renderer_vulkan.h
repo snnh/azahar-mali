@@ -219,6 +219,7 @@ private:
     bool secondaryWindowEnabled;
     bool screenRendered;
     u64 previous_game_frame_tick{};
+    Core::GpuTimestampToken present_gpu_scope{};
 };
 
 } // namespace Vulkan

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <fmt/format.h>
 #include "common/file_derived.h"
@@ -33,13 +34,18 @@
 
 namespace Loader {
 
-static std::string g_program_id;
+namespace {
+std::mutex g_program_id_mutex;
+std::string g_program_id;
+} // Anonymous namespace
 
 std::string getProgramId() {
+    std::scoped_lock lock(g_program_id_mutex);
     return g_program_id;
 }
 
 void resetProgramId() {
+    std::scoped_lock lock(g_program_id_mutex);
     g_program_id.clear();
 }
 
@@ -354,7 +360,10 @@ ResultStatus AppLoader_NCCH::Load(std::shared_ptr<Kernel::Process>& process) {
 
     ReadProgramId(ncch_program_id);
     std::string program_id{fmt::format("{:016X}", ncch_program_id)};
-    g_program_id = program_id;
+    {
+        std::scoped_lock lock(g_program_id_mutex);
+        g_program_id = program_id;
+    }
 
     LOG_INFO(Loader, "Program ID: {}", program_id);
 

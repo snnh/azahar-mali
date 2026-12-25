@@ -2,14 +2,17 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <bit>
 #include "common/arch.h"
 #include "common/archives.h"
+#include "common/logging/log.h"
 #include "common/microprofile.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/memory.h"
 #include "video_core/debug_utils/debug_utils.h"
+#include "video_core/pica/output_vertex.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/pica/vertex_loader.h"
 #include "video_core/rasterizer_interface.h"
@@ -70,7 +73,8 @@ static_assert(sizeof(CommandHeader) == sizeof(u32), "CommandHeader has incorrect
 PicaCore::PicaCore(Memory::MemorySystem& memory_, std::shared_ptr<DebugContext> debug_context_)
     : memory{memory_}, debug_context{std::move(debug_context_)},
       geometry_pipeline{regs.internal, gs_unit, gs_setup},
-      shader_engine{CreateEngine(Settings::values.use_shader_jit.GetValue())} {
+      shader_engine{CreateEngine(Settings::values.use_shader_jit.GetValue())},
+      few_vertices_engine{CreateEngine(false)} {
     InitializeRegs();
     dirty_regs.SetAllDirty();
 
@@ -89,7 +93,24 @@ PicaCore::PicaCore(Memory::MemorySystem& memory_, std::shared_ptr<DebugContext> 
     primitive_assembler.Reconfigure(PipelineRegs::TriangleTopology::List);
 }
 
-PicaCore::~PicaCore() = default;
+PicaCore::~PicaCore() {
+    if (overwrite_stats.draws == 0) {
+        return;
+    }
+    const auto& r = overwrite_stats.rejects;
+    LOG_INFO(HW_GPU,
+             "Overwrite check: draws={} candidates={} covered={} exact={} noted_color={} "
+             "noted_depth={} reject_more_than_two_triangles={} reject_alpha_test={} reject_clip={} "
+             "reject_cull={} reject_fragment_op={} reject_depth_test={} reject_stencil_test={} "
+             "reject_scissor_exclude={} reject_scissor_include={} reject_color_state={} "
+             "reject_depth_state={} reject_gs={} reject_vertex_count={} reject_vertex_memory={} "
+             "reject_viewport={} reject_vertex_clip={} reject_corners={} reject_diagonal={} "
+             "reject_not_exact={}",
+             overwrite_stats.draws, overwrite_stats.candidates, overwrite_stats.covered,
+             overwrite_stats.exact, overwrite_stats.noted_color, overwrite_stats.noted_depth,
+             r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12],
+             r[13], r[14], r[15], r[16], r[17], r[18], r[19]);
+}
 
 void PicaCore::InitializeRegs() {
     // Values initialized by GSP
@@ -1042,6 +1063,141 @@ void PicaCore::DrawImmediate() {
     }
 }
 
+namespace {
+
+using OverwriteRejectArray = std::array<u64, 24>;
+
+enum OverwriteReject : u32 {
+    RejectMoreThanTwoTriangles = 1,
+    RejectAlphaTest = 2,
+    RejectClip = 3,
+    RejectCull = 4,
+    RejectFragmentOp = 5,
+    RejectDepthTest = 6,
+    RejectStencilTest = 7,
+    RejectScissorExclude = 8,
+    RejectScissorInclude = 9,
+    RejectColorState = 10,
+    RejectDepthState = 11,
+    RejectGs = 12,
+    RejectVertexCount = 13,
+    RejectVertexMemory = 14,
+    RejectViewport = 15,
+    RejectVertexClip = 16,
+    RejectCorners = 17,
+    RejectDiagonal = 18,
+    RejectNotExact = 19,
+};
+
+void RecordOverwriteReject(OverwriteRejectArray* rejects, OverwriteReject reason) {
+    if (rejects != nullptr) {
+        ++(*rejects)[static_cast<u32>(reason)];
+    }
+}
+
+/// What a draw overwrites if its triangles cover the viewport: every pixel of the colour
+/// buffer in the area it is confined to, every pixel of depth and stencil there.
+struct Overwrites {
+    bool color{};
+    bool depth{};
+};
+
+Overwrites MayOverwriteArea(const RegsInternal& regs, OverwriteRejectArray* rejects = nullptr) {
+    using Func = FramebufferRegs::CompareFunc;
+    const auto& framebuffer = regs.framebuffer.framebuffer;
+    const auto& merger = regs.framebuffer.output_merger;
+    const auto& rasterizer = regs.rasterizer;
+
+    // Two triangles at the most, facing either way, and no fragment of them is dropped.
+    bool geometry_rejected = false;
+    if (regs.pipeline.num_vertices > 6) {
+        RecordOverwriteReject(rejects, RejectMoreThanTwoTriangles);
+        geometry_rejected = true;
+    }
+    if (merger.alpha_test.enable) {
+        RecordOverwriteReject(rejects, RejectAlphaTest);
+        geometry_rejected = true;
+    }
+    if (rasterizer.clip_enable) {
+        RecordOverwriteReject(rejects, RejectClip);
+        geometry_rejected = true;
+    }
+    if (rasterizer.cull_mode == RasterizerRegs::CullMode::KeepClockWise ||
+        rasterizer.cull_mode == RasterizerRegs::CullMode::KeepCounterClockWise) {
+        RecordOverwriteReject(rejects, RejectCull);
+        geometry_rejected = true;
+    }
+    if (merger.fragment_operation_mode != FramebufferRegs::FragmentOperationMode::Default) {
+        RecordOverwriteReject(rejects, RejectFragmentOp);
+        geometry_rejected = true;
+    }
+    if (geometry_rejected) {
+        return {};
+    }
+    if (merger.depth_test_enable && merger.depth_test_func != Func::Always) {
+        RecordOverwriteReject(rejects, RejectDepthTest);
+        return {};
+    }
+    const bool has_stencil = regs.framebuffer.HasStencil();
+    const bool tests_stencil = has_stencil && merger.stencil_test.enable;
+    if (tests_stencil && merger.stencil_test.func != Func::Always) {
+        RecordOverwriteReject(rejects, RejectStencilTest);
+        return {};
+    }
+    // The scissor must not cut away any of the viewport.
+    const auto& scissor = rasterizer.scissor_test;
+    if (scissor.mode == RasterizerRegs::ScissorMode::Exclude) {
+        RecordOverwriteReject(rejects, RejectScissorExclude);
+        return {};
+    }
+    if (scissor.mode == RasterizerRegs::ScissorMode::Include) {
+        const auto viewport = rasterizer.GetViewportRect();
+        if (static_cast<s32>(scissor.x1) > viewport.left ||
+            static_cast<s32>(scissor.y1) > viewport.bottom ||
+            static_cast<s32>(scissor.x2) + 1 < viewport.right ||
+            static_cast<s32>(scissor.y2) + 1 < viewport.top) {
+            RecordOverwriteReject(rejects, RejectScissorInclude);
+            return {};
+        }
+    }
+
+    Overwrites result;
+    // All of each pixel is written, and nothing of what it held goes into the result.
+    if (framebuffer.allow_color_write != 0 && merger.red_enable && merger.green_enable &&
+        merger.blue_enable && merger.alpha_enable) {
+        if (merger.alphablend_enable) {
+            const auto& blending = merger.alpha_blending;
+            result.color = blending.factor_source_rgb == FramebufferRegs::BlendFactor::One &&
+                           blending.factor_source_a == FramebufferRegs::BlendFactor::One &&
+                           blending.factor_dest_rgb == FramebufferRegs::BlendFactor::Zero &&
+                           blending.factor_dest_a == FramebufferRegs::BlendFactor::Zero &&
+                           blending.blend_equation_rgb == FramebufferRegs::BlendEquation::Add &&
+                           blending.blend_equation_a == FramebufferRegs::BlendEquation::Add;
+        } else {
+            result.color = merger.logic_op == FramebufferRegs::LogicOp::Copy;
+        }
+    }
+    if (!result.color) {
+        RecordOverwriteReject(rejects, RejectColorState);
+    }
+    // Depth and stencil are one buffer, so both have to be all new.
+    const bool may_write = framebuffer.allow_depth_stencil_write != 0;
+    bool new_stencil = true;
+    if (has_stencil) {
+        using Action = FramebufferRegs::StencilAction;
+        const Action action = merger.stencil_test.action_depth_pass;
+        new_stencil = tests_stencil && may_write && merger.stencil_test.write_mask == 0xFF &&
+                      (action == Action::Replace || action == Action::Zero);
+    }
+    result.depth = may_write && merger.depth_write_enable && new_stencil;
+    if (!result.depth) {
+        RecordOverwriteReject(rejects, RejectDepthState);
+    }
+    return result;
+}
+
+} // Anonymous namespace
+
 void PicaCore::DrawArrays(bool is_indexed) {
     MICROPROFILE_SCOPE(GPU_Drawing);
 
@@ -1076,8 +1232,35 @@ void PicaCore::DrawArrays(bool is_indexed) {
     delay_generator.AddVertices(regs.internal.pipeline.num_vertices,
                                 regs.internal.pipeline.triangle_topology);
 
+    // If the triangles of the draw cover the entire viewport and the draw replaces every pixel
+    // it is confined to, the renderer can begin its pass without loading what was there before.
+    ++overwrite_stats.draws;
+    const Overwrites may_overwrite = MayOverwriteArea(regs.internal, &overwrite_stats.rejects);
+    bool covers_viewport = false;
+    bool covers_exactly = false;
+    if (may_overwrite.color || may_overwrite.depth) {
+        ++overwrite_stats.candidates;
+        covers_viewport = CoversViewport(is_indexed, &covers_exactly, &overwrite_stats.rejects);
+        if (covers_viewport) {
+            ++overwrite_stats.covered;
+            if (covers_exactly) {
+                ++overwrite_stats.exact;
+            }
+        }
+    }
+    const bool overwrites = covers_viewport && covers_exactly;
+    if (overwrites && may_overwrite.color) {
+        ++overwrite_stats.noted_color;
+    }
+    if (overwrites && may_overwrite.depth) {
+        ++overwrite_stats.noted_depth;
+    }
+    rasterizer->NoteDrawOverwrites(overwrites && may_overwrite.color,
+                                   overwrites && may_overwrite.depth);
+
     // Attempt to use hardware vertex shaders if possible.
     if (accelerate_draw && rasterizer->AccelerateDrawBatch(is_indexed)) {
+        rasterizer->NoteDrawOverwrites(false, false);
         return;
     }
 
@@ -1086,10 +1269,141 @@ void PicaCore::DrawArrays(bool is_indexed) {
 
     // Draw emitted triangles.
     rasterizer->DrawTriangles();
+    rasterizer->NoteDrawOverwrites(false, false);
 
     if (debug_context) {
         debug_context->OnEvent(DebugContext::Event::FinishedPrimitiveBatch, nullptr);
     }
+}
+
+bool PicaCore::CoversViewport(bool is_indexed, bool* exactly, OverwriteRejectArray* rejects) {
+    using Topology = PipelineRegs::TriangleTopology;
+    const auto& pipeline = regs.internal.pipeline;
+    if (pipeline.use_gs != PipelineRegs::UseGS::No || !primitive_assembler.IsEmpty()) {
+        RecordOverwriteReject(rejects, RejectGs);
+        return false;
+    }
+    const Topology topology = pipeline.triangle_topology;
+    const u32 count = pipeline.num_vertices;
+    const bool is_list = topology == Topology::List || topology == Topology::Shader;
+    if (count != (is_list ? 6u : 4u)) {
+        RecordOverwriteReject(rejects, RejectVertexCount);
+        return false;
+    }
+
+    const PAddr base_address = pipeline.vertex_attributes.GetPhysicalBaseAddress();
+    if (memory.GetPhysicalPointer(base_address) == nullptr) {
+        RecordOverwriteReject(rejects, RejectVertexMemory);
+        return false;
+    }
+    const auto& index_info = pipeline.index_array;
+    const u8* index_address_8 = nullptr;
+    if (is_indexed) {
+        index_address_8 = memory.GetPhysicalPointer(base_address + index_info.offset);
+        if (index_address_8 == nullptr) {
+            RecordOverwriteReject(rejects, RejectVertexMemory);
+            return false;
+        }
+    }
+    const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
+    const bool index_u16 = index_info.format != 0;
+
+    const VertexLoader loader(memory, pipeline);
+    ShaderUnit shader_unit;
+    few_vertices_engine->SetupBatch(vs_setup, regs.internal.vs.main_offset);
+
+    // A full-screen pass is often drawn a fraction of a pixel off the viewport. It replaces what
+    // the target holds as long as its triangles cover the centre of every pixel, which they do
+    // with each vertex less than half a pixel inside of its corner. A pixel is one of the
+    // console's here: that is where the game means the triangles to end.
+    const f32 width = f24::FromRaw(regs.internal.rasterizer.viewport_size_x).ToFloat32() * 2.f;
+    const f32 height = f24::FromRaw(regs.internal.rasterizer.viewport_size_y).ToFloat32() * 2.f;
+    if (!(width >= 1.f && height >= 1.f)) {
+        RecordOverwriteReject(rejects, RejectViewport);
+        return false;
+    }
+    constexpr f32 MAX_INSIDE = 0.45f;
+    constexpr f32 MAX_OUTSIDE = 1.f;
+    constexpr f32 DEPTH_TOLERANCE = 1e-4f;
+    // How far inside still counts as at the corner itself
+    constexpr f32 MAX_INSIDE_EXACTLY = 0.01f;
+    bool at_corners = true;
+
+    // Where each vertex ends up, in pixels from the corner it is at (positive to the outside),
+    // and that corner: bit 0 for the right, bit 1 for the top.
+    std::array<Common::Vec2<f32>, 6> offsets{};
+    std::array<u32, 6> corners{};
+    for (u32 index = 0; index < count; ++index) {
+        const u32 vertex = is_indexed
+                               ? (index_u16 ? index_address_16[index] : index_address_8[index])
+                               : (index + pipeline.vertex_offset);
+        AttributeBuffer input;
+        loader.LoadVertex(base_address, index, vertex, input, input_default_attributes);
+        shader_unit.LoadInput(regs.internal.vs, input);
+        few_vertices_engine->Run(vs_setup, shader_unit);
+        AttributeBuffer output;
+        shader_unit.WriteOutput(regs.internal.vs, output);
+        const OutputVertex shaded{regs.internal.rasterizer, output};
+
+        const f32 w = shaded.pos.w.ToFloat32();
+        if (!(w > 0.f)) {
+            RecordOverwriteReject(rejects, RejectVertexClip);
+            return false;
+        }
+        // A vertex in front of or behind the depth range has its triangle cut.
+        const f32 z = shaded.pos.z.ToFloat32() / w;
+        if (!(z <= DEPTH_TOLERANCE && z >= -1.f - DEPTH_TOLERANCE)) {
+            RecordOverwriteReject(rejects, RejectVertexClip);
+            return false;
+        }
+        const f32 x = shaded.pos.x.ToFloat32() / w;
+        const f32 y = shaded.pos.y.ToFloat32() / w;
+        const Common::Vec2<f32> offset{(std::abs(x) - 1.f) * width / 2.f,
+                                       (std::abs(y) - 1.f) * height / 2.f};
+        if (!(offset.x >= -MAX_INSIDE && offset.x <= MAX_OUTSIDE && offset.y >= -MAX_INSIDE &&
+              offset.y <= MAX_OUTSIDE)) {
+            RecordOverwriteReject(rejects, RejectVertexClip);
+            return false;
+        }
+        offsets[index] = offset;
+        corners[index] = (x > 0.f ? 1u : 0u) | (y > 0.f ? 2u : 0u);
+        at_corners =
+            at_corners && offset.x >= -MAX_INSIDE_EXACTLY && offset.y >= -MAX_INSIDE_EXACTLY;
+    }
+
+    const std::array<u32, 3> first{0, 1, 2};
+    const std::array<u32, 3> second = is_list                       ? std::array<u32, 3>{3, 4, 5}
+                                      : topology == Topology::Strip ? std::array<u32, 3>{1, 2, 3}
+                                                                    : std::array<u32, 3>{0, 2, 3};
+    // The corner a triangle lacks, if its vertices are at three different ones.
+    const auto lacking = [&corners](const std::array<u32, 3>& triangle) -> s32 {
+        const u32 present = (1u << corners[triangle[0]]) | (1u << corners[triangle[1]]) |
+                            (1u << corners[triangle[2]]);
+        return std::popcount(present) == 3 ? std::countr_zero(~present & 0xFu) : -1;
+    };
+    // Two halves of the viewport along a diagonal lack corners opposite each other.
+    const s32 first_lacks = lacking(first);
+    const s32 second_lacks = lacking(second);
+    if (first_lacks < 0 || second_lacks < 0 || (first_lacks ^ second_lacks) != 3) {
+        RecordOverwriteReject(rejects, RejectCorners);
+        return false;
+    }
+    // No gap along that diagonal: the two triangles end in the same places.
+    for (const u32 a : first) {
+        for (const u32 b : second) {
+            if (corners[a] == corners[b] && offsets[a] != offsets[b]) {
+                RecordOverwriteReject(rejects, RejectDiagonal);
+                return false;
+            }
+        }
+    }
+    if (exactly != nullptr) {
+        *exactly = at_corners;
+    }
+    if (!at_corners) {
+        RecordOverwriteReject(rejects, RejectNotExact);
+    }
+    return true;
 }
 
 void PicaCore::LoadVertices(bool is_indexed) {
@@ -1213,6 +1527,7 @@ bool PicaCore::TrackRightEyeDraw() {
         return false;
     }
     // The draw still takes its time on the emulated GPU.
+    ++right_eye_skipped_draws;
     delay_generator.AddVertices(regs.internal.pipeline.num_vertices,
                                 regs.internal.pipeline.triangle_topology);
     return true;

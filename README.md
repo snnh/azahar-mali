@@ -18,29 +18,27 @@ The project continues the legacy of **Citra** and is actively developed by a com
 
 **English**
 
-This fork focuses on MediaTek Dimensity performance and convenience improvements while continuing to track upstream Azahar.
+This fork focuses on MediaTek Dimensity and other Android performance and convenience improvements while continuing to track upstream Azahar.
 
-- Performance optimizations specifically targeted at MediaTek Dimensity series SoCs, including Dynarmic fastmem enabled by default on Android arm64 builds.
-- Vulkan/Mali TBDR optimizations: synchronized pipeline caches with background save, full-width render areas with dynamic scissor, on-demand storage usage to restore AFBC/UBWC, optimized MSAA resolve and FSR fast paths, and direct 1:1 present copies.
-- Graphics settings improvements: immediate refresh after changes, dependent FSR options disabled when unavailable or on OpenGL, and SwinIR no longer restricted by the FSR screen scope.
-- Optional Vulkan FSR 1 (EASU) output upscaling for the final presented image (off by default), alongside the existing per-texture Texture Filter options.
-- Experimental SwinIR-S x2 Transformer AI enhancement selectable as a Texture Filter (SwinIR 2x / 4x / 6x) (model bundled in the APK, Vulkan-only GPU inference via NCNN with FP16 storage; samples the high-resolution framebuffer to 240x400 with GPU downsample, runs asynchronously with multi-slot readback/upload staging, produces a 480x800 enhanced image and uses GPU scaling for 4x/6x output; FSR 1 can then upscale the full screen; disabled when Vulkan is unavailable).
-- Improved and expanded Chinese translations.
-- Integrated convenience features.
+- Performance optimizations for MediaTek Dimensity and other SoCs, with Dynarmic fastmem enabled by default on Android arm64 builds.
+- Vulkan/Mali TBDR optimizations, GPU capability profiles with runtime detection and optional variable-rate shading, plus faster renderpass/clear and presentation paths.
+- Automatic right-eye skipping in 2D output to avoid rendering an unused eye.
+- Graphics settings improvements, a GPU capability tier check, and separate top/bottom screen internal resolution settings.
+- Optional Vulkan FSR 1 output upscaling and an experimental SwinIR AI texture filter.
+- Improved and expanded Chinese translations and integrated convenience features.
 - This fork does not welcome any individual or organization using Claude models to perform any operations on this project.
 - Roadmap: planned work and progress are tracked via [GitHub Issues](https://github.com/snnh/azahar-mali/issues) and [Releases](https://github.com/snnh/azahar-mali/releases).
 
 **中文**
 
-本分支专注于 MediaTek 天玑系列的性能优化与易用性改进，并持续跟进上游 Azahar 的更新。
+本分支专注于 mali GPU的性能优化与易用性改进，并持续跟进上游 Azahar 的更新。
 
-- 专门针对 MediaTek 天玑系列 SoC 进行了性能优化，Android arm64 构建默认启用 Dynarmic fastmem。
-- Vulkan/Mali TBDR 优化：管线缓存同步与后台保存、全幅 renderArea + dynamic scissor、按需启用 Storage 恢复 AFBC/UBWC、优化 MSAA resolve 与 FSR 快速路径、1:1 呈现直接使用 copy。
-- 图形设置改进：修改后立即刷新显示，FSR 依赖项不可用或 OpenGL 下禁用，SwinIR 不再受 FSR 屏幕范围限制。
-- 可选的 Vulkan FSR 1（EASU）最终输出超分辨率（默认关闭），与现有逐纹理 Texture Filter 共存。
-- 实验性 SwinIR-S x2 Transformer AI 增强，作为“纹理滤镜”中的可选项（SwinIR 2x / 4x / 6x）（模型内置 APK，通过 NCNN Vulkan GPU 以 FP16 存储异步推理；高分辨率画面经 GPU 降采样为 240x400，异步多槽 staging 读回/上传，输出 480x800 增强画面，4x/6x 输出使用 GPU 放大；之后可由 FSR 1 做整屏上采样；Vulkan 不可用时不会开启）。
-- 完善并扩充了中文翻译。
-- 集成了便捷化功能。
+- 专门针对 MediaTek 天玑系列 等SoC 进行了性能优化，Android arm64 构建默认启用 Dynarmic fastmem。
+- Vulkan/Mali TBDR 渲染优化、GPU 能力分档与运行时检测、可选 VRS，以及更高效的 renderpass/clear 与呈现路径。
+- 2D 输出自动跳过未使用的右眼渲染。
+- 图形设置改进与 GPU 能力档位检测，支持分别设置上屏与下屏的内部分辨率。
+- 可选的 Vulkan FSR 1 输出超分与实验性 SwinIR AI 纹理滤镜。
+- 完善并扩充了中文翻译，集成便捷化功能。
 - 本分支不欢迎任何使用 Claude 模型的个人或组织以任何形式对本项目进行操作。
 - Roadmap：计划中的工作与进展将通过 [GitHub Issues](https://github.com/snnh/azahar-mali/issues) 和 [Releases](https://github.com/snnh/azahar-mali/releases) 持续更新。
 
@@ -48,10 +46,16 @@ This fork focuses on MediaTek Dimensity performance and convenience improvements
 
 Android builds are available on the [Releases](https://github.com/snnh/azahar-mali/releases) page. Please choose the package that matches your device:
 
-- **Standard / 通用版**: Recommended for all supported devices. Uses the generic ARMv8.2 build.
+- **Standard / 通用版**: Uses the generic ARMv8.2 build (requires dotprod/FP16/LSE). For older ARMv8.0-A devices, build with `CITRA_ARM64_GENERIC=1` to use the ARMv8-A baseline.
 - **A720-tuned / A720 调度优化版**: Uses `-mtune=cortex-a720` scheduling. **Only compatible with MediaTek Dimensity 8400 and above, and Dimensity 9300 and above devices.** / **仅适配 MediaTek 天玑 8400 及以上和 9300 及以上机型。**
 
 If you are unsure which package to choose, use the Standard build. / 如果不确定该选哪个版本，建议下载通用版。
+
+**GPU capability profiles / GPU 能力分档**: the default `universal` build detects GPU capabilities at runtime; optional `legacy`, `modern`, and `next` profiles can be selected with `CITRA_GPU_PROFILE` when building. A profile never enables unsupported features.
+
+**GPU 能力分档**：默认 `universal` 包会在运行时检测 GPU 能力；构建时也可通过 `CITRA_GPU_PROFILE` 选择 `legacy`、`modern` 或 `next` 档位，且不会绕过设备能力检测。
+
+If you are unsure which package to choose, use the Universal build. / 如果不确定该选哪个版本，建议下载 Universal 通用版。
 
 Android arm64 builds enable Dynarmic fastmem by default. To build without it, set `CITRA_FASTMEM=0` in the Gradle environment or pass `-DCITRA_FASTMEM=OFF` to CMake. / Android arm64 构建默认启用 Dynarmic fastmem；如需关闭，请在 Gradle 环境设置 `CITRA_FASTMEM=0`，或在 CMake 配置时传入 `-DCITRA_FASTMEM=OFF`。
 

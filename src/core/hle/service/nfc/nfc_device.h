@@ -106,6 +106,8 @@ private:
 
     SerializableAmiiboFile tag{};
     SerializableEncryptedAmiiboFile encrypted_tag{};
+    SerializableEncryptedAmiiboFile previous_generated_amiibo{};
+    bool has_previous_generated_amiibo{};
     Core::System& system;
 
     template <class Archive>

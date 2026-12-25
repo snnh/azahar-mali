@@ -100,8 +100,11 @@ std::shared_ptr<Common::DynamicLibrary> OpenLibrary(
     [[maybe_unused]] Frontend::GraphicsContext* context) {
 #ifdef ANDROID
     // Android may override the Vulkan driver from the frontend.
-    if (auto library = context->GetDriverLibrary(); library) {
-        return library;
+    // Headless probes may not have a frontend context.
+    if (context) {
+        if (auto library = context->GetDriverLibrary(); library) {
+            return library;
+        }
     }
 #endif
     auto library = std::make_shared<Common::DynamicLibrary>();

@@ -506,6 +506,8 @@ void BindBlitState(vk::CommandBuffer cmdbuf, vk::PipelineLayout layout,
 
 bool BlitHelper::BlitDepthStencil(Surface& source, Surface& dest,
                                   const VideoCore::TextureBlit& blit) {
+    source.FlushPendingClear();
+    dest.FlushPendingClear();
     if (!instance.IsShaderStencilExportSupported()) {
         LOG_ERROR(Render_Vulkan, "Unable to emulate depth stencil images");
         return false;
@@ -547,7 +549,8 @@ bool BlitHelper::BlitDepthStencil(Surface& source, Surface& dest,
 
 bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
                                       const VideoCore::TextureCopy& copy) {
-
+    source.FlushPendingClear();
+    dest.FlushPendingClear();
     const bool multisample = (source.sample_count > 1) && (dest.sample_count > 1);
     const Type src_type = multisample ? Type::MultiSampled : Type::Current;
 
@@ -566,7 +569,7 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
                                  vk::ImageLayout::eDepthStencilReadOnlyOptimal);
     update_queue.AddStorageImage(descriptor_set, 2, dest.ImageView(ViewType::Sample, src_type));
 
-    renderpass_cache.EndRendering();
+    renderpass_cache.EndRendering(RenderPassFlushReason::Transfer);
 
     scheduler.Record([this, pipeline, descriptor_set, copy, src_image = source.Image(src_type),
                       dst_image = dest.Image(src_type)](vk::CommandBuffer cmdbuf) {
@@ -677,6 +680,8 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
 
 bool BlitHelper::ReinterpretColor16(Surface& source, Surface& dest,
                                     const VideoCore::TextureCopy& copy) {
+    source.FlushPendingClear();
+    dest.FlushPendingClear();
     const auto src_index = Color16Index(source.pixel_format);
     const auto dst_index = Color16Index(dest.pixel_format);
     if (!src_index || !dst_index || copy.src_level != 0 || copy.dst_level != 0 ||
@@ -701,7 +706,7 @@ bool BlitHelper::ReinterpretColor16(Surface& source, Surface& dest,
         MakeFilterPipeline(color16_reinterpret_frag[*src_index][*dst_index],
                            single_texture_pipeline_layout, renderpass);
 
-    renderpass_cache.EndRendering();
+    renderpass_cache.EndRendering(RenderPassFlushReason::Transfer);
     const auto color_barrier = [](vk::Image image, vk::AccessFlags src_access,
                                   vk::AccessFlags dst_access) {
         return vk::ImageMemoryBarrier{
@@ -749,7 +754,7 @@ bool BlitHelper::ReinterpretColor16(Surface& source, Surface& dest,
                                           copy.dst_offset.x + copy.extent.width, copy.dst_offset.y};
     DrawFilter(pipeline, single_texture_pipeline_layout, descriptor_set, dest.Framebuffer(),
                renderpass, dst_rect, src_rect, source.RealExtent(), dest.RealExtent(), 1.0f);
-    renderpass_cache.EndRendering();
+    renderpass_cache.EndRendering(RenderPassFlushReason::Transfer);
     scheduler.Record([post_barrier, write_stages](vk::CommandBuffer cmdbuf) {
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput, write_stages,
                                vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
@@ -759,6 +764,7 @@ bool BlitHelper::ReinterpretColor16(Surface& source, Surface& dest,
 
 bool BlitHelper::DepthToBuffer(Surface& source, vk::Buffer buffer,
                                const VideoCore::BufferTextureCopy& copy) {
+    source.FlushPendingClear();
     const auto descriptor_set = compute_buffer_provider.Commit();
     update_queue.AddImageSampler(descriptor_set, 0, 0, source.DepthView(), nearest_sampler,
                                  vk::ImageLayout::eDepthStencilReadOnlyOptimal);
@@ -767,7 +773,7 @@ bool BlitHelper::DepthToBuffer(Surface& source, vk::Buffer buffer,
     update_queue.AddBuffer(descriptor_set, 2, buffer, copy.buffer_offset, copy.buffer_size,
                            vk::DescriptorType::eStorageBuffer);
 
-    renderpass_cache.EndRendering();
+    renderpass_cache.EndRendering(RenderPassFlushReason::Transfer);
     scheduler.Record([this, descriptor_set, copy, src_image = source.Image(),
                       extent = source.RealExtent(false)](vk::CommandBuffer cmdbuf) {
         const vk::ImageMemoryBarrier pre_barrier = {
@@ -833,6 +839,7 @@ bool BlitHelper::DepthToBuffer(Surface& source, vk::Buffer buffer,
 }
 
 void BlitHelper::ResolveTexture(Surface& surface) {
+    surface.FlushPendingClear();
     surface.ClearMsaaDirty();
     if (surface.Aspect() != vk::ImageAspectFlagBits::eColor) {
         return;
@@ -975,6 +982,7 @@ vk::Pipeline BlitHelper::MakeDepthStencilBlitPipeline() {
 }
 
 bool BlitHelper::Filter(Surface& surface, const VideoCore::TextureBlit& blit) {
+    surface.FlushPendingClear();
     const auto filter = Settings::values.texture_filter.GetValue();
     if (filter == Settings::TextureFilter::NoFilter ||
         Settings::IsSwinIRTextureFilter(filter)) {
@@ -1008,6 +1016,7 @@ bool BlitHelper::Filter(Surface& surface, const VideoCore::TextureBlit& blit) {
 }
 
 void BlitHelper::FilterAnime4K(Surface& surface, const VideoCore::TextureBlit& blit) {
+    surface.FlushPendingClear();
     // The gradients cover the whole surface so every pass samples its inputs at the same
     // normalized coordinates. Only the region around the blit is drawn.
     const VideoCore::Extent extent = surface.RealExtent(false);
@@ -1028,7 +1037,7 @@ void BlitHelper::FilterAnime4K(Surface& surface, const VideoCore::TextureBlit& b
     const vk::PipelineLayout layout = three_textures_pipeline_layout;
 
     const auto barrier = [this] {
-        renderpass_cache.EndRendering();
+        renderpass_cache.EndRendering(RenderPassFlushReason::Transfer);
         scheduler.Record([](vk::CommandBuffer cmdbuf) {
             cmdbuf.pipelineBarrier(FILTER_PASS_SRC_STAGES, FILTER_PASS_DST_STAGES,
                                    vk::DependencyFlagBits::eByRegion, FILTER_PASS_BARRIER, {}, {});
@@ -1109,7 +1118,7 @@ BlitHelper::Anime4KImages& BlitHelper::GetAnime4KImages(u32 width, u32 height) {
     create(images.xy, ANIME4K_XY_FORMAT, xy_renderpass, "Anime4K XY");
     create(images.lumad, ANIME4K_LUMAD_FORMAT, lumad_renderpass, "Anime4K LUMAD");
 
-    renderpass_cache.EndRendering();
+    renderpass_cache.EndRendering(RenderPassFlushReason::Transfer);
     scheduler.Record([xy = images.xy.image, lumad = images.lumad.image](vk::CommandBuffer cmdbuf) {
         const auto init_barrier = [](vk::Image image) {
             return vk::ImageMemoryBarrier{
@@ -1216,6 +1225,7 @@ vk::Pipeline BlitHelper::MakeFilterPipeline(vk::ShaderModule fragment_shader,
 
 void BlitHelper::FilterPass(Surface& surface, vk::Pipeline pipeline, vk::PipelineLayout layout,
                             const VideoCore::TextureBlit& blit) {
+    surface.FlushPendingClear();
     const auto texture_descriptor_set = single_texture_provider.Commit();
     update_queue.AddImageSampler(texture_descriptor_set, 0, 0,
                                  surface.ImageView(ViewType::Sample, Type::Base), linear_sampler,

@@ -62,6 +62,7 @@
 
 #ifdef ENABLE_VULKAN
 #include "jni/emu_window/emu_window_vk.h"
+#include "video_core/renderer_vulkan/vk_gpu_tier_probe.h"
 #if CITRA_ARCH(arm64)
 #include <adrenotools/driver.h>
 #endif
@@ -85,6 +86,7 @@ namespace {
 
 ANativeWindow* s_surface;
 ANativeWindow* s_secondary_surface;
+std::atomic<bool> s_secondary_display_active{false};
 
 enum class CompressionStatus : jint {
     Success = 0,
@@ -188,7 +190,7 @@ static void PresentLoop(std::stop_token stop_token) {
             continue;
         }
         window->TryPresenting();
-        if (secondary_window) {
+        if (secondary_window && secondary_window->IsSecondaryDisplayActive()) {
             secondary_window->TryPresenting();
         }
     }
@@ -243,7 +245,8 @@ static void WaitForEmulationSurfaces(std::unique_lock<std::recursive_mutex>& sur
 
 static void EnsureSwinIRModelLoaded() {
     auto& upscaler = VideoCore::SwinIRUpscaler::Instance();
-    if (!Settings::IsSwinIRTextureFilter(Settings::values.texture_filter.GetValue())) {
+    if (Settings::GetWorkingGraphicsAPI() != Settings::GraphicsAPI::Vulkan ||
+        !Settings::IsSwinIRTextureFilter(Settings::values.texture_filter.GetValue())) {
         upscaler.Unload();
         return;
     }
@@ -396,6 +399,12 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 #error "At least one renderer must be enabled."
 #endif
         break;
+    }
+
+    if (secondary_window) {
+        const bool active = s_secondary_display_active.load(std::memory_order_relaxed);
+        secondary_window->SetSecondaryDisplayActive(active);
+        LOG_INFO(Frontend, "Secondary display presentation: {}", active ? "active" : "inactive");
     }
 
     Camera::RegisterFactory("image", std::make_unique<Camera::StillImage::Factory>());
@@ -553,6 +562,20 @@ void Java_org_citra_citra_1emu_NativeLibrary_surfaceChanged(JNIEnv* env,
     }
 
     LOG_INFO(Frontend, "Surface changed");
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_setSecondaryDisplayActive(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, jboolean active) {
+    std::scoped_lock lock{surface_mutex};
+    const bool enabled = active != JNI_FALSE;
+    const bool previous = s_secondary_display_active.exchange(enabled, std::memory_order_relaxed);
+    if (secondary_window) {
+        secondary_window->SetSecondaryDisplayActive(enabled);
+    }
+    if (previous != enabled) {
+        LOG_INFO(Frontend, "Secondary display presentation: {}",
+                 enabled ? "active" : "inactive");
+    }
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_secondarySurfaceChanged(JNIEnv* env,
@@ -905,10 +928,8 @@ void Java_org_citra_citra_1emu_NativeLibrary_unPauseEmulation([[maybe_unused]] J
 
 void Java_org_citra_citra_1emu_NativeLibrary_pauseEmulation([[maybe_unused]] JNIEnv* env,
                                                             [[maybe_unused]] jobject obj) {
-    auto& system = Core::System::GetInstance();
-    if (system.IsPoweredOn()) {
-        system.GPU().Renderer().SavePipelineCache();
-    }
+    // Do not touch the renderer from the UI thread; pipeline caches are saved on title
+    // switch/shutdown by the emulation thread.
     pause_emulation = true;
     auto* handler = InputManager::NDKMotionHandler();
     if (handler) {
@@ -1345,6 +1366,24 @@ void Java_org_citra_citra_1emu_NativeLibrary_logDeviceInfo([[maybe_unused]] JNIE
     LOG_INFO(Frontend, "Host CPU: {}", Common::GetCPUCaps().cpu_string);
     // There is no decent way to get the OS version, so we log the API level instead.
     LOG_INFO(Frontend, "Host OS: Android API level {}", android_get_device_api_level());
+}
+
+jintArray Java_org_citra_citra_1emu_NativeLibrary_detectGpuTier(JNIEnv* env,
+                                                                [[maybe_unused]] jobject obj) {
+    jint values[4] = {-1, 0, 0, 3};
+#ifdef ENABLE_VULKAN
+    const Vulkan::GpuTierProbeResult info = Vulkan::ProbeGpuTier(vulkan_library.get());
+    values[0] = static_cast<jint>(info.tier);
+    values[1] = info.fragment_shading_rate ? 1 : 0;
+    values[2] = info.fragment_shader_barycentric ? 1 : 0;
+    values[3] = static_cast<jint>(info.tier_cap);
+#endif
+    jintArray result = env->NewIntArray(4);
+    if (result == nullptr) {
+        return nullptr;
+    }
+    env->SetIntArrayRegion(result, 0, 4, values);
+    return result;
 }
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_isFullConsoleLinked(JNIEnv* env, jobject obj) {

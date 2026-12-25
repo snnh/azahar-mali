@@ -404,6 +404,8 @@ enum class MapMemoryExFlag {
     MAPEXFLAGS_PRIVATE = (1 << 0),
 };
 
+class SVC_IPCCallback;
+
 class SVC : public SVCWrapper<SVC> {
 public:
     SVC(Core::System& system);
@@ -508,6 +510,8 @@ private:
         const char* name;
         u32 cycles;
     };
+
+    std::shared_ptr<SVC_IPCCallback> ipc_callback;
 
     static const std::array<FunctionDef, 180> SVC_Table;
     static const FunctionDef* GetSVCInfo(u32 func_num);
@@ -806,11 +810,6 @@ const std::shared_ptr<SVC_SyncCallback>& GetSyncCallback(bool do_output) {
     return do_output ? output_callback : no_output_callback;
 }
 
-const std::shared_ptr<SVC_IPCCallback>& GetIPCCallback(Core::System& system) {
-    static const auto callback = std::make_shared<SVC_IPCCallback>(system);
-    return callback;
-}
-
 } // namespace
 
 /// Wait for a handle to synchronize, timeout after the specified nanoseconds
@@ -1083,7 +1082,7 @@ Result SVC::ReplyAndReceive(s32* index, VAddr handles_address, s32 handle_count,
 
     thread->wait_objects = std::move(objects);
 
-    thread->wakeup_callback = GetIPCCallback(system);
+    thread->wakeup_callback = ipc_callback;
 
     system.PrepareReschedule();
 
@@ -2481,7 +2480,9 @@ void SVC::CallSVC(u32 immediate) {
     system.perf_stats->EndSVCProcessing();
 }
 
-SVC::SVC(Core::System& system) : system(system), kernel(system.Kernel()), memory(system.Memory()) {}
+SVC::SVC(Core::System& system)
+    : system(system), kernel(system.Kernel()), memory(system.Memory()),
+      ipc_callback(std::make_shared<SVC_IPCCallback>(system)) {}
 
 u32 SVC::GetReg(std::size_t n) {
     return system.GetRunningCore().GetReg(static_cast<int>(n));

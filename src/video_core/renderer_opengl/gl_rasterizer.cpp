@@ -951,6 +951,8 @@ bool RasterizerOpenGL::AccelerateDisplay(const Pica::FramebufferConfig& config,
         (float)src_rect.top / (float)scaled_height, (float)src_rect.right / (float)scaled_width);
 
     screen_info.display_texture = src_surface.Handle();
+    screen_info.source_width = scaled_width;
+    screen_info.source_height = scaled_height;
 
     return true;
 }

@@ -49,6 +49,18 @@ struct RasterizerRegs {
                 f24::FromRaw(clip_coef[3])};
     }
 
+    Common::Rectangle<s32> GetViewportRect() const {
+        return {
+            // These registers hold half-width and half-height, so must be multiplied by 2
+            static_cast<s32>(viewport_corner.x), // left
+            static_cast<s32>(viewport_corner.y) +
+                static_cast<s32>(f24::FromRaw(viewport_size_y).ToFloat32() * 2),
+            static_cast<s32>(viewport_corner.x) +
+                static_cast<s32>(f24::FromRaw(viewport_size_x).ToFloat32() * 2),
+            static_cast<s32>(viewport_corner.y) // bottom
+        };
+    }
+
     /// Window positions have ten bits per axis. A fragment lands at the corner plus its position in
     /// the viewport, modulo WindowFragmentWrap, so a window corner close to 1024 will cause
     /// fragments to wrap around.

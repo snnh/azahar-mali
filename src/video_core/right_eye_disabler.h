@@ -49,11 +49,36 @@ public:
 
     void OnTopScreenSwap(PAddr left, PAddr right);
 
-    void OnDisplayTransfer(const Pica::DisplayTransferConfig& config);
+    /// Returns true when the transfer targets an unused right-eye buffer in 2D output and its
+    /// copy can be skipped (the game content was already skipped/reused from the left eye).
+    bool OnDisplayTransfer(const Pica::DisplayTransferConfig& config);
 
     void OnTextureCopy(PAddr input);
 
-    bool ShouldAllowFill(PAddr start, PAddr end) const;
+    bool ShouldAllowFill(PAddr start, PAddr end);
+
+    [[nodiscard]] bool IsEnabled() const noexcept {
+        return enabled;
+    }
+    [[nodiscard]] bool IsActive() const noexcept {
+        return active;
+    }
+    [[nodiscard]] const char* GetLayoutName() const noexcept;
+    [[nodiscard]] u64 GetSkippedFills() const noexcept {
+        return skipped_fills;
+    }
+    [[nodiscard]] u64 GetLeftTransfers() const noexcept {
+        return left_transfers;
+    }
+    [[nodiscard]] u64 GetRightTransfers() const noexcept {
+        return right_transfers;
+    }
+    [[nodiscard]] u64 GetSwaps() const noexcept {
+        return swaps;
+    }
+    [[nodiscard]] u64 GetSkippedTransfers() const noexcept {
+        return skipped_transfers;
+    }
 
 private:
     enum class Layout { None, Shared, Separate, Split };
@@ -89,5 +114,10 @@ private:
     bool eye_read = false;
 
     bool skipping = false;
+    u64 skipped_fills{};
+    u64 left_transfers{};
+    u64 right_transfers{};
+    u64 swaps{};
+    u64 skipped_transfers{};
 };
 } // namespace VideoCore

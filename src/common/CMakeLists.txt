@@ -3,6 +3,8 @@ include(GenerateSCMRev)
 add_library(citra_common STATIC EXCLUDE_FROM_ALL
     aarch64/cpu_detect.cpp
     aarch64/cpu_detect.h
+    aarch64/cpu_topology.cpp
+    aarch64/cpu_topology.h
     aarch64/oaknut_abi.h
     aarch64/oaknut_util.h
     alignment.h
@@ -90,6 +92,8 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     swap.h
     tar_file.cpp
     tar_file.h
+    thermal_monitor.cpp
+    thermal_monitor.h
     texture.cpp
     texture.h
     thread.cpp

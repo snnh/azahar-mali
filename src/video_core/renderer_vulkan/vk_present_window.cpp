@@ -2,13 +2,17 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include "common/aarch64/cpu_topology.h"
+#include "common/logging/log.h"
 #include "common/microprofile.h"
 #include "common/settings.h"
 #include "common/thread.h"
+#include "core/frame_waits.h"
 #include "core/frontend/emu_window.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_present_window.h"
+#include <chrono>
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "vk_platform.h"
@@ -147,6 +151,11 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
         }
     }
 
+    LOG_INFO(Render_Vulkan, "Present window: frames={} async_present={} copy_queue=graphics "
+             "present_queue={}",
+             num_images, use_present_thread,
+             instance.HasDedicatedPresentQueue() ? "dedicated" : "shared");
+
     if (use_present_thread) {
         present_thread = std::jthread([this](std::stop_token token) { PresentThread(token); });
     }
@@ -154,6 +163,16 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
 
 PresentWindow::~PresentWindow() {
     scheduler.Finish();
+    if (present_timing_frames != 0) {
+        const auto ms = [this](std::size_t i) {
+            return static_cast<f64>(present_timing_ns[i].load(std::memory_order_relaxed)) /
+                   1.0e6 / static_cast<f64>(present_timing_frames);
+        };
+        LOG_INFO(Render_Vulkan,
+                 "Present timing: frames={} acquire_ms={:.3f} submit_copy_ms={:.3f} "
+                 "present_khr_ms={:.3f} total_ms={:.3f}",
+                 present_timing_frames, ms(0), ms(1), ms(2), ms(3));
+    }
     const vk::Device device = instance.GetDevice();
     // If the window is destroyed before the next_surface is
     // consumed, make sure to destroy it here to prevent a
@@ -248,8 +267,13 @@ Frame* PresentWindow::GetRenderFrame() {
     MICROPROFILE_SCOPE(Vulkan_WaitPresent);
 
     // Wait for free presentation frames
-    std::unique_lock lock{free_mutex};
-    free_cv.wait(lock, [this] { return !free_queue.empty(); });
+    std::unique_lock lock{free_mutex, std::defer_lock};
+    {
+        const Core::ScopedFrameWait free_frame_wait{scheduler.GetFrameWaits(),
+                                                    Core::FrameWait::FreeFrame};
+        lock.lock();
+        free_cv.wait(lock, [this] { return !free_queue.empty(); });
+    }
 
     // Take the frame from the queue
     Frame* frame = free_queue.front();
@@ -264,17 +288,21 @@ Frame* PresentWindow::GetRenderFrame() {
     };
 
     // Wait for the presentation to be finished so all frame resources are free
-    while (wait() != vk::Result::eSuccess) {
-        // Retry if the waiting times out
-        if (result == vk::Result::eTimeout) {
-            continue;
-        }
+    {
+        const Core::ScopedFrameWait present_fence_wait{scheduler.GetFrameWaits(),
+                                                       Core::FrameWait::PresentFence};
+        while (wait() != vk::Result::eSuccess) {
+            // Retry if the waiting times out
+            if (result == vk::Result::eTimeout) {
+                continue;
+            }
 
-        // eErrorInitializationFailed occurs on Mali GPU drivers due to them
-        // using the ppoll() syscall which isn't correctly restarted after a signal,
-        // we need to manually retry waiting in that case
-        if (result == vk::Result::eErrorInitializationFailed) {
-            continue;
+            // eErrorInitializationFailed occurs on Mali GPU drivers due to them
+            // using the ppoll() syscall which isn't correctly restarted after a signal,
+            // we need to manually retry waiting in that case
+            if (result == vk::Result::eErrorInitializationFailed) {
+                continue;
+            }
         }
     }
 
@@ -283,6 +311,7 @@ Frame* PresentWindow::GetRenderFrame() {
 }
 
 void PresentWindow::Present(Frame* frame) {
+    frame->gpu_copy_token = scheduler.AllocateGpuScope(Core::GpuStage::PresentCopy);
     if (!use_present_thread) {
         scheduler.WaitWorker();
         CopyToSwapchain(frame);
@@ -316,6 +345,9 @@ void PresentWindow::WaitPresent() {
 
 void PresentWindow::PresentThread(std::stop_token token) {
     Common::SetCurrentThreadName("VulkanPresent");
+    if (instance.UseArmWorkerPolicy()) {
+        Common::ApplyArmPerformanceAffinity("VulkanPresent");
+    }
     while (!token.stop_requested()) {
         std::unique_lock lock{queue_mutex};
 
@@ -387,6 +419,9 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
 #endif
         std::scoped_lock submit_lock{scheduler.submit_mutex};
         graphics_queue.waitIdle();
+        if (instance.HasDedicatedPresentQueue()) {
+            instance.GetPresentQueue().waitIdle();
+        }
         swapchain.Create(frame->width, frame->height, surface, low_refresh_rate);
     };
 
@@ -399,9 +434,26 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
         recreate_swapchain(false);
     }
 
-    while (!swapchain.AcquireNextImage()) {
+    const auto timing_start = std::chrono::steady_clock::now();
+    auto timing_last = timing_start;
+    const auto add_timing = [this, timing_start, &timing_last](std::size_t index) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto begin = index == 3 ? timing_start : timing_last;
+        present_timing_ns[index].store(
+            present_timing_ns[index].load(std::memory_order_relaxed) +
+                std::chrono::duration_cast<std::chrono::nanoseconds>(now - begin).count(),
+            std::memory_order_relaxed);
+        timing_last = now;
+    };
+    const auto acquire_next_image = [&]() {
+        const Core::ScopedFrameWait acquire_wait{scheduler.GetFrameWaits(),
+                                                 Core::FrameWait::Acquire};
+        return swapchain.AcquireNextImage();
+    };
+    while (!acquire_next_image()) {
         recreate_swapchain(true);
     }
+    add_timing(0);
 
     const vk::Image swapchain_image = swapchain.Image();
 
@@ -410,6 +462,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
     };
     const vk::CommandBuffer cmdbuf = frame->cmdbuf;
     cmdbuf.begin(begin_info);
+    scheduler.RecordGpuScopeBegin(cmdbuf, frame->gpu_copy_token);
 
     const vk::Extent2D extent = swapchain.GetExtent();
     const std::array pre_barriers{
@@ -448,7 +501,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
     };
     const vk::ImageMemoryBarrier post_barrier{
         .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-        .dstAccessMask = vk::AccessFlagBits::eMemoryRead,
+        .dstAccessMask = vk::AccessFlagBits::eNone,
         .oldLayout = vk::ImageLayout::eTransferDstOptimal,
         .newLayout = vk::ImageLayout::ePresentSrcKHR,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -485,15 +538,21 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
                          MakeImageCopy(frame->width, frame->height, extent.width, extent.height));
     }
 
-    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-                           vk::PipelineStageFlagBits::eAllCommands,
+    // Present only needs the transfer writes made available to the presentation engine; no
+    // later graphics stage waits on the swapchain image.
+    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                           vk::PipelineStageFlagBits::eBottomOfPipe,
                            vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
 
+    scheduler.RecordGpuScopeEnd(cmdbuf, frame->gpu_copy_token);
+    frame->gpu_copy_token = {};
     cmdbuf.end();
 
+    // The copy command buffer only contains transfer work. Wait for both the acquired image and
+    // the rendered frame before any transfer stage command can execute.
     static constexpr std::array<vk::PipelineStageFlags, 2> wait_stage_masks = {
-        vk::PipelineStageFlagBits::eColorAttachmentOutput,
-        vk::PipelineStageFlagBits::eAllGraphics,
+        vk::PipelineStageFlagBits::eAllCommands,
+        vk::PipelineStageFlagBits::eAllCommands,
     };
 
     const vk::Semaphore present_ready = swapchain.GetPresentReadySemaphore();
@@ -510,16 +569,32 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
         .pSignalSemaphores = &present_ready,
     };
 
-    std::scoped_lock submit_lock{scheduler.submit_mutex, recreate_surface_mutex};
+    const auto submit_copy = [&] {
+        try {
+            // Always submit the present copy on the graphics queue. The dedicated present queue
+            // is then used only by presentKHR; queueing the copy there made presentKHR wait on
+            // the graphics frame's render_ready semaphore on this driver.
+            graphics_queue.submit(submit_info, frame->present_done);
+        } catch (vk::DeviceLostError& err) {
+            LOG_CRITICAL(Render_Vulkan, "Device lost during present submit: {}", err.what());
+            UNREACHABLE();
+        }
+    };
+    const auto present_swapchain = [&] {
+        const Core::ScopedFrameWait present_wait{scheduler.GetFrameWaits(),
+                                                 Core::FrameWait::Present};
+        swapchain.Present();
+    };
 
-    try {
-        graphics_queue.submit(submit_info, frame->present_done);
-    } catch (vk::DeviceLostError& err) {
-        LOG_CRITICAL(Render_Vulkan, "Device lost during present submit: {}", err.what());
-        UNREACHABLE();
+    {
+        std::scoped_lock submit_lock{scheduler.submit_mutex, recreate_surface_mutex};
+        submit_copy();
     }
-
-    swapchain.Present();
+    add_timing(1);
+    present_swapchain();
+    add_timing(2);
+    add_timing(3);
+    ++present_timing_frames;
 }
 
 vk::RenderPass PresentWindow::CreateRenderpass() {

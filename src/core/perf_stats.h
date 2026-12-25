@@ -4,15 +4,18 @@
 
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <string>
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "common/thread.h"
+#include "core/frame_waits.h"
+#include "core/gpu_timings.h"
 
 namespace Core {
 
@@ -22,7 +25,7 @@ namespace Core {
  */
 class PerfStats {
 public:
-    explicit PerfStats(u64 title_id);
+    explicit PerfStats(u64 title_id, std::string log_dir = {});
     ~PerfStats();
 
     using Clock = std::chrono::high_resolution_clock;
@@ -88,6 +91,40 @@ public:
     void EndSystemFrame();
     void EndGameFrame();
 
+    /**
+     * Records the wait breakdown of one system frame for the diagnostic `_waits.csv` history.
+     * Called once per frame on the emulation thread just before EndFrame; frame interval and
+     * emulation thread CPU time come from the delta to the previous call. Does not change any
+     * timing used by the other statistics or by the emulator.
+     */
+    void RecordVulkanFrame(const FrameWaitSample& waits, u64 frame_id = 0);
+
+    /**
+     * Fills the GPU stage diagnostics row created for frame_id by RecordVulkanFrame. The row is
+     * written to `_gpu.csv` at shutdown; unknown frame ids are ignored.
+     */
+    void RecordGpuFrame(u64 frame_id, const GpuFrameSample& sample);
+
+    /**
+     * Enables ARM64 JIT block diagnostics (`_jit.csv`) for this session. Idempotent and cheap
+     * enough to be called from the JIT Run/Step hot path: returns immediately when there is no
+     * frame history. Must be called on the emulation thread, like RecordJitBlock.
+     */
+    void EnableJitRecording() noexcept;
+
+    /**
+     * Whether JIT block diagnostics are being recorded. False until EnableJitRecording() is
+     * called, e.g. while the ARM64 JIT backend is not active or when frame recording is off.
+     */
+    bool IsJitRecording() const noexcept;
+
+    /**
+     * Records one JIT-compiled block's elapsed host wall-clock time in nanoseconds (on cache
+     * misses, not emulation-thread CPU time). Called on the emulation thread, the same thread
+     * that calls RecordVulkanFrame; lock-free, allocation-free, log-free and does no timing.
+     */
+    void RecordJitBlock(u64 elapsed_ns) noexcept;
+
     Results GetAndResetStats(std::chrono::microseconds current_system_time_us);
 
     Results GetLastStats();
@@ -135,11 +172,11 @@ private:
 
     /// Title ID for the game that is running. 0 if there is no game running yet
     u64 title_id{0};
-    /// Current index for writing to the perf_history array
-    std::size_t current_index{0};
-    /// Stores an hour of historical frametime data useful for processing and tracking performance
-    /// regressions with code changes.
-    std::array<double, 216000> perf_history{};
+    // Keep the mean available even when per-frame recording is disabled.
+    std::size_t history_frames{};
+    double history_sum_ms{};
+    struct FrameHistory;
+    std::unique_ptr<FrameHistory> history;
 
     /// Point when the cumulative counters were reset
     Clock::time_point reset_point = Clock::now();

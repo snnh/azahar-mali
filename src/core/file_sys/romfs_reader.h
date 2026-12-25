@@ -75,7 +75,8 @@ public:
 private:
     std::unique_ptr<FileUtil::IOFileBase> file;
 
-    // Total cache size: 8MB (1024 x 8KB pages)
+    // Total cache capacity: 8MB (1024 x 8KB pages), allocated lazily per populated page so
+    // each reader does not reserve 8MB up front.
     static constexpr std::size_t cache_line_size = (1 << 13); // 8KB
     static constexpr std::size_t cache_line_count = 1024;
 
@@ -84,7 +85,8 @@ private:
         std::size_t valid_size = 0;
     };
 
-    Common::StaticLRUCache<std::size_t, CachePage, cache_line_count> cache;
+    using CacheEntry = std::unique_ptr<CachePage>;
+    Common::StaticLRUCache<std::size_t, CacheEntry, cache_line_count> cache;
     // Protects only the in-memory LRU cache (never held across disk I/O so slow misses and big
     // reads never block CacheReady() or cache hits).
     mutable std::shared_mutex cache_mutex;

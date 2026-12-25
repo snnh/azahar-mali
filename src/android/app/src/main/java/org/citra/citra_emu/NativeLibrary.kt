@@ -6,13 +6,19 @@ package org.citra.citra_emu
 
 import android.Manifest.permission
 import android.app.Dialog
+import android.content.Context
 import android.content.DialogInterface
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.text.Html
 import android.text.TextUtils
@@ -182,6 +188,7 @@ object NativeLibrary {
     // Second window
     external fun secondarySurfaceChanged(secondary_surface: Surface)
     external fun secondarySurfaceDestroyed()
+    external fun setSecondaryDisplayActive(active: Boolean)
 
     /**
      * Unpauses emulation from a paused state.
@@ -696,6 +703,14 @@ object NativeLibrary {
      */
     external fun logDeviceInfo()
 
+    /**
+     * Lightweight Vulkan capability probe used by the settings UI.
+     * Returns [tier, fragment_shading_rate, fragment_shader_barycentric, build_tier_cap].
+     * tier: 0 = Legacy, 1 = Modern, 2 = Next, -1 = probe failed.
+     * build_tier_cap: 0 = Legacy, 1 = Modern, 2 = Next, 3 = Universal (runtime detection).
+     */
+    external fun detectGpuTier(): IntArray
+
     private fun readSwinIRModelAsset(name: String): ByteArray? {
         return try {
             CitraApplication.appContext.assets.open("models/$name").use { it.readBytes() }
@@ -914,6 +929,56 @@ object NativeLibrary {
     @Keep
     @JvmStatic
     fun isUsingAngleForOpenGL(): Boolean = GraphicsUtil.isUsingAngleForOpenGL()
+
+    @Keep
+    @JvmStatic
+    fun getBatteryTemperatureC(): Double {
+        return try {
+            val batteryIntent = CitraApplication.appContext.registerReceiver(
+                null,
+                IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            )
+            val tenths = batteryIntent?.getIntExtra(
+                BatteryManager.EXTRA_TEMPERATURE,
+                Int.MIN_VALUE
+            ) ?: Int.MIN_VALUE
+            if (tenths == Int.MIN_VALUE) Double.NaN else tenths / 10.0
+        } catch (_: Exception) {
+            Double.NaN
+        }
+    }
+
+    @Keep
+    @JvmStatic
+    fun getThermalStatus(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return -1
+        }
+        return try {
+            val powerManager = CitraApplication.appContext.getSystemService(
+                Context.POWER_SERVICE
+            ) as? PowerManager ?: return -1
+            powerManager.currentThermalStatus
+        } catch (_: Exception) {
+            -1
+        }
+    }
+
+    @Keep
+    @JvmStatic
+    fun getThermalHeadroom(): Double {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return Double.NaN
+        }
+        return try {
+            val powerManager = CitraApplication.appContext.getSystemService(
+                Context.POWER_SERVICE
+            ) as? PowerManager ?: return Double.NaN
+            powerManager.getThermalHeadroom(0).toDouble()
+        } catch (_: Exception) {
+            Double.NaN
+        }
+    }
 
     @Keep
     @JvmStatic

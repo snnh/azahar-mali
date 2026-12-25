@@ -79,6 +79,10 @@ public:
         return false;
     }
 
+    /// Hints that the next draw replaces all color/depth pixels in its render area.
+    virtual void NoteDrawOverwrites([[maybe_unused]] bool color,
+                                    [[maybe_unused]] bool depth) {}
+
     virtual void LoadDefaultDiskResources(
         [[maybe_unused]] const std::atomic_bool& stop_loading,
         [[maybe_unused]] const DiskResourceLoadCallback& callback) {}

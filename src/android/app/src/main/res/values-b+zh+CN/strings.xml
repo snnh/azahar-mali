@@ -256,6 +256,11 @@
     <string name="expand_to_cutout_area_description">扩大显示区域以包含裁剪（或切口）区域。</string>
     <string name="internal_resolution">内部分辨率</string>
     <string name="internal_resolution_description">指定渲染使用的分辨率。高分辨率将大大提高视觉质量，但也会对性能造成很大影响，并可能导致某些应用出现故障。</string>
+    <string name="top_screen_resolution">上屏内部分辨率</string>
+    <string name="top_screen_resolution_description">指定上屏渲染使用的内部分辨率。高分辨率将提高画面质量，但会明显增加性能负担，部分应用可能出现画面异常。</string>
+    <string name="bottom_screen_resolution">下屏内部分辨率</string>
+    <string name="bottom_screen_resolution_description">指定下屏渲染使用的内部分辨率。自动模式会根据上屏分辨率在 3x-5x 间自适应；如果游戏主画面在下屏，或需要分别控制上下屏画质与性能，可手动选择固定倍率。</string>
+    <string name="bottom_resolution_setting_auto">自动（自适应 3x-5x）</string>
     <string name="internal_resolution_setting_auto">自动（屏幕大小）</string>
     <string name="internal_resolution_setting_1x">原生（400x240）</string>
     <string name="internal_resolution_setting_2x">2 倍（800x480）</string>
@@ -793,7 +798,7 @@
     <string name="zimbabwe">津巴布韦</string>
     <string name="azerbaijan">阿塞拜疆</string>
     <string name="mauritania">毛里塔尼亚</string>
-    <string name="mali">马里</string>
+    <string name="mali">Mali</string>
     <string name="niger">尼日尔</string>
     <string name="chad">乍得</string>
     <string name="sudan">苏丹</string>
@@ -1119,4 +1124,22 @@
     <string name="update_check_channel_description">检查更新时使用的发布通道。</string>
     <string name="update_check_channel_stable">稳定版 (Stable)</string>
     <string name="update_check_channel_prerelease">测试版 (Prerelease)</string>
+    <string name="fragment_shading_rate">可变速率着色 (VRS)</string>
+    <string name="fragment_shading_rate_description">在支持的 Mali GPU 上，当内部分辨率达到 4x 及以上时使用硬件 2x2 可变速率着色。可显著降低高分辨率下的片元着色开销并提升性能，内部纹理细节会略微变软。关闭后保持逐像素精确着色。</string>
+    <string name="gpu_tier_check">检测 GPU 能力档位</string>
+    <string name="gpu_tier_check_description">检测当前 Vulkan 驱动支持的能力，并显示设备属于 Legacy、Modern 还是 Next 档。Universal 通用包会在运行时自动选择档位；此检测不会修改设置或启动游戏。</string>
+    <string name="gpu_tier_not_detected">点击检测</string>
+    <string name="gpu_tier_legacy">Legacy</string>
+    <string name="gpu_tier_modern">Modern</string>
+    <string name="gpu_tier_next">Next</string>
+    <string name="gpu_tier_unknown">未知</string>
+    <string name="gpu_tier_supported">支持</string>
+    <string name="gpu_tier_not_supported">不支持</string>
+    <string name="gpu_tier_detection_result_title">GPU 能力档位</string>
+    <string name="gpu_tier_detection_result_message">检测结果：%1$s\n2x2 VRS：%2$s\n片元着色器重心坐标：%3$s\n构建档位：%4$s</string>
+    <string name="gpu_tier_probe_failed">检测失败：无法在该设备上初始化 Vulkan。</string>
+    <string name="gpu_tier_build_universal">Universal（自动检测）</string>
+    <string name="gpu_tier_build_legacy">Legacy</string>
+    <string name="gpu_tier_build_modern">Modern</string>
+    <string name="gpu_tier_build_next">Next</string>
 </resources>

@@ -7,6 +7,7 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <unordered_map>
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -162,6 +163,9 @@ void DescriptorHeap::Allocate(std::size_t begin, std::size_t end) {
         const auto result =
             device.allocateDescriptorSets(&alloc_info, descriptor_sets.data() + begin);
         if (result == vk::Result::eSuccess) {
+            for (std::size_t i = begin; i < end; ++i) {
+                descriptor_indices.emplace(static_cast<VkDescriptorSet>(descriptor_sets[i]), i);
+            }
             break;
         }
         // eErrorFragmentedPool: pool has space but is too fragmented to allocate.
@@ -181,6 +185,20 @@ void DescriptorHeap::Allocate(std::size_t begin, std::size_t end) {
 vk::DescriptorSet DescriptorHeap::Commit() {
     const std::size_t index = CommitResource();
     return descriptor_sets[index];
+}
+
+void DescriptorHeap::Pin(vk::DescriptorSet set) {
+    const auto it = descriptor_indices.find(static_cast<VkDescriptorSet>(set));
+    if (it != descriptor_indices.end()) {
+        ticks[it->second] = std::numeric_limits<u64>::max();
+    }
+}
+
+void DescriptorHeap::Unpin(vk::DescriptorSet set) {
+    const auto it = descriptor_indices.find(static_cast<VkDescriptorSet>(set));
+    if (it != descriptor_indices.end()) {
+        ticks[it->second] = master_semaphore->CurrentTick();
+    }
 }
 
 void DescriptorHeap::AppendDescriptorPool() {

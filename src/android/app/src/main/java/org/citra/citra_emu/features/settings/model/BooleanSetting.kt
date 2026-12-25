@@ -94,6 +94,11 @@ enum class BooleanSetting(
         CitraSettings.SECTION_RENDERER,
         true
     ),
+    FRAGMENT_SHADING_RATE(
+        SettingKeys.fragment_shading_rate(),
+        CitraSettings.SECTION_RENDERER,
+        true
+    ),
     DISK_SHADER_CACHE(SettingKeys.use_disk_shader_cache(), CitraSettings.SECTION_RENDERER, true),
     DUMP_TEXTURES(SettingKeys.dump_textures(), CitraSettings.SECTION_UTILITY, false),
     CUSTOM_TEXTURES(SettingKeys.custom_textures(), CitraSettings.SECTION_UTILITY, false),

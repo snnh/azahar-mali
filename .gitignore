@@ -64,3 +64,9 @@ GIT-TAG
 
 # verify-release.sh downloads
 verify/
+
+# Fork maintainer local-only files (kept out of the tree)
+plan.md
+log/
+.owc/
+.env

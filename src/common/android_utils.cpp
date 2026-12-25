@@ -3,6 +3,8 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #ifdef ANDROID
+#include <limits>
+
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
@@ -207,6 +209,46 @@ bool IsPortraitMode() {
 bool IsUsingAngleForOpenGL() {
     auto env = GetEnvForThread();
     return env->CallStaticBooleanMethod(native_library, is_using_angle_for_opengl);
+}
+
+double GetBatteryTemperatureC() {
+    if (get_battery_temperature_c == nullptr) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    auto env = GetEnvForThread();
+    const jdouble value =
+        env->CallStaticDoubleMethod(native_library, get_battery_temperature_c);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return static_cast<double>(value);
+}
+
+int GetThermalStatus() {
+    if (get_thermal_status == nullptr) {
+        return -1;
+    }
+    auto env = GetEnvForThread();
+    const jint value = env->CallStaticIntMethod(native_library, get_thermal_status);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return -1;
+    }
+    return static_cast<int>(value);
+}
+
+double GetThermalHeadroom() {
+    if (get_thermal_headroom == nullptr) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    auto env = GetEnvForThread();
+    const jdouble value = env->CallStaticDoubleMethod(native_library, get_thermal_headroom);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return static_cast<double>(value);
 }
 
 bool CopyFile(const std::string& source, const std::string& destination_path,

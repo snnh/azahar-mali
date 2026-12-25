@@ -188,21 +188,76 @@ vec4 FsrEasuScreen(int screen_id, vec2 uv, vec4 i_resolution) {
     return vec4(result, fC4.a);
 }
 
+// RCAS tap limit from the FSR1 reference; the negative lobe never exceeds it.
+#define FSR_RCAS_LIMIT (0.25 - 1.0 / 16.0)
+
+// RCAS (robust contrast adaptive sharpening), adapted from AMD FidelityFX FSR1 (ffx_fsr1.h).
+// Runs at destination resolution: inv_dst is one output pixel in the source texture's UV space,
+// so the neighbourhood is the adjacent output pixels for any scale factor (upscale or downscale).
+vec3 FsrRcasScreen(int screen_id, vec2 uv, vec2 inv_dst, vec3 center, float con) {
+    const vec3 b = LoadScreen(screen_id, uv + vec2(0.0, -inv_dst.y)).rgb;
+    const vec3 d = LoadScreen(screen_id, uv + vec2(-inv_dst.x, 0.0)).rgb;
+    const vec3 e = center;
+    const vec3 f = LoadScreen(screen_id, uv + vec2(inv_dst.x, 0.0)).rgb;
+    const vec3 h = LoadScreen(screen_id, uv + vec2(0.0, inv_dst.y)).rgb;
+
+    // Fade sharpening out where the local contrast is already high (noise/detail protection).
+    const float bL = b.g + 0.5 * (b.b + b.r);
+    const float dL = d.g + 0.5 * (d.b + d.r);
+    const float eL = e.g + 0.5 * (e.b + e.r);
+    const float fL = f.g + 0.5 * (f.b + f.r);
+    const float hL = h.g + 0.5 * (h.b + h.r);
+    const float luma_diff = 0.25 * (bL + dL + fL + hL) - eL;
+    const float luma_hi = max(max(bL, dL), max(eL, max(fL, hL)));
+    const float luma_lo = min(min(bL, dL), min(eL, min(fL, hL)));
+    float nz = clamp(abs(luma_diff) / max(luma_hi - luma_lo, 1.0e-5), 0.0, 1.0);
+    nz = 1.0 - 0.5 * nz;
+
+    const vec3 mn4 = min(min(b, d), min(f, h));
+    const vec3 mx4 = max(max(b, d), max(f, h));
+    const vec2 peakC = vec2(1.0, -4.0);
+    // Guard both denominators so flat or saturated neighbourhoods cannot produce NaN.
+    const vec3 hitMin = mn4 / max(4.0 * mx4, vec3(1.0e-5));
+    const vec3 hitMax = (peakC.x - mx4) / min(4.0 * mn4 + peakC.y, vec3(-1.0e-5));
+    const vec3 lobeRGB = max(-hitMin, hitMax);
+    float lobe = max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b));
+    lobe = clamp(lobe, -FSR_RCAS_LIMIT, 0.0) * con * nz;
+    return (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+}
+
 void main() {
     bool is_bottom = (screen_id_l == 2);
     bool apply_upscale = upscaling_screen == 0 ||
                          (upscaling_screen == 1 && !is_bottom) ||
                          (upscaling_screen == 2 && is_bottom);
     float strength = clamp(upscaling_strength, 0.0, 1.0);
+    const vec4 bilinear = LoadScreen(screen_id_l, frag_tex_coord);
     if (!apply_upscale || strength <= 0.0001) {
-        color = LoadScreen(screen_id_l, frag_tex_coord);
+        color = bilinear;
         return;
     }
-    vec4 upscaled = FsrEasuScreen(screen_id_l, frag_tex_coord, i_resolution);
-    if (strength >= 0.9999) {
-        color = upscaled;
-        return;
+
+    // Number of destination pixels along each source axis. The layout may rotate the screens, so
+    // derive it from the destination area and the source aspect instead of assuming an axis order.
+    // Clamp both sizes so a degenerate screen rect cannot produce inf/NaN.
+    const vec2 src_size = max(i_resolution.xy, vec2(1.0));
+    const float dst_area = max(o_resolution.x, 1.0) * max(o_resolution.y, 1.0);
+    const vec2 dst_pixels = max(vec2(sqrt(dst_area * src_size.x / src_size.y),
+                                     sqrt(dst_area * src_size.y / src_size.x)),
+                                vec2(1.0));
+    const bool upscaling = dst_pixels.x > src_size.x && dst_pixels.y > src_size.y;
+
+    // EASU reconstructs detail when upscaling; when the source is already larger (e.g. 14x
+    // internal into a 1080p-class window) it is skipped and only the sharpen pass runs.
+    vec4 base = bilinear;
+    if (upscaling) {
+        const vec4 upscaled = FsrEasuScreen(screen_id_l, frag_tex_coord, i_resolution);
+        base = vec4(mix(bilinear.rgb, upscaled.rgb, strength), upscaled.a);
     }
-    vec4 bilinear = LoadScreen(screen_id_l, frag_tex_coord);
-    color = vec4(mix(bilinear.rgb, upscaled.rgb, strength), upscaled.a);
+
+    // RCAS sharpen at output resolution so the entire screen is post-processed, not just the
+    // regions EASU reconstructed. Strength 1.0 keeps the reference amplitude (con = 1).
+    const vec2 inv_dst = 1.0 / dst_pixels;
+    const float con = exp2(-(1.0 - strength) * 2.0);
+    color = vec4(FsrRcasScreen(screen_id_l, frag_tex_coord, inv_dst, base.rgb, con), base.a);
 }

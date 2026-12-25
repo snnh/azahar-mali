@@ -99,7 +99,19 @@ GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
     impl->pica.BindRasterizer(impl->rasterizer);
 }
 
-GPU::~GPU() = default;
+GPU::~GPU() {
+    if (right_eye_disabler) {
+        LOG_INFO(HW_GPU,
+                 "Right eye: enabled={} active={} layout={} skipped_draws={} skipped_fills={} "
+                 "skipped_transfers={} left_transfers={} right_transfers={} swaps={}",
+                 right_eye_disabler->IsEnabled(), right_eye_disabler->IsActive(),
+                 right_eye_disabler->GetLayoutName(), impl->pica.GetRightEyeSkippedDraws(),
+                 right_eye_disabler->GetSkippedFills(),
+                 right_eye_disabler->GetSkippedTransfers(),
+                 right_eye_disabler->GetLeftTransfers(),
+                 right_eye_disabler->GetRightTransfers(), right_eye_disabler->GetSwaps());
+    }
+}
 
 constexpr Result ResultInvalidGpuBuffer(ErrorDescription::InvalidAddress, ErrorModule::GX,
                                         ErrorSummary::InvalidArgument,
@@ -566,8 +578,8 @@ void GPU::MemoryTransfer() {
             DelayGenerator::GetCopyMode(config.IsInputVRAM(), config.IsOutputVRAM()), true,
             config.texture_copy.size);
     } else {
-        right_eye_disabler->OnDisplayTransfer(config);
-        if (!impl->rasterizer->AccelerateDisplayTransfer(config)) {
+        const bool skip_transfer = right_eye_disabler->OnDisplayTransfer(config);
+        if (!skip_transfer && !impl->rasterizer->AccelerateDisplayTransfer(config)) {
             impl->sw_blitter->DisplayTransfer(config);
         }
         delay = DelayGenerator::CalculateDelayNanoseconds(

@@ -719,6 +719,9 @@ PAddr& Memory::MemorySystem::Plugin3GXFramebufferAddress() {
 
 void MemorySystem::RegisterWatchpoint(const Kernel::Process& process, VAddr addr, u32 size) {
     auto& page_table = *process.vm_manager.page_table;
+#ifdef CITRA_FASTMEM
+    std::scoped_lock mark_lock{impl->mark_mutex};
+#endif
 
     VAddr current = addr;
     VAddr end = addr + size;
@@ -762,6 +765,9 @@ void MemorySystem::RegisterWatchpoint(const Kernel::Process& process, VAddr addr
 
 void MemorySystem::UnregisterWatchpoint(const Kernel::Process& process, VAddr addr, u32 size) {
     auto& page_table = *process.vm_manager.page_table;
+#ifdef CITRA_FASTMEM
+    std::scoped_lock mark_lock{impl->mark_mutex};
+#endif
 
     VAddr current = addr;
     VAddr end = addr + size;

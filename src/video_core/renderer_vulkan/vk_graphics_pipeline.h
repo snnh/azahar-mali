@@ -63,6 +63,8 @@ union RasterizationState {
     BitField<0, 2, Pica::PipelineRegs::TriangleTopology> topology;
     BitField<4, 2, Pica::RasterizerRegs::CullMode> cull_mode;
     BitField<6, 1, u8> flip_viewport;
+    // Not a PICA register: selects a per-pipeline VRS state for high-resolution targets.
+    BitField<7, 1, u8> fragment_shading_rate;
 
     static consteval u64 StructHash() {
         constexpr u64 STRUCT_VERSION = 0;

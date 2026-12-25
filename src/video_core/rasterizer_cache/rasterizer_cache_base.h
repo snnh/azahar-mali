@@ -20,6 +20,7 @@
 #include "video_core/rasterizer_cache/surface_debug.h"
 #include "video_core/rasterizer_cache/surface_params.h"
 #include "video_core/rasterizer_cache/texture_cube.h"
+#include "video_core/rasterizer_cache/utils.h"
 
 namespace Memory {
 class MemorySystem;
@@ -27,6 +28,7 @@ class MemorySystem;
 
 namespace Pica {
 struct RegsInternal;
+struct FramebufferConfig;
 struct DisplayTransferConfig;
 struct MemoryFillConfig;
 } // namespace Pica
@@ -88,11 +90,64 @@ public:
     /// Notify the cache that a new frame has been queued
     void TickFrame();
 
+    /// Monotonically increases whenever a surface is destroyed or the cache is cleared.
+    [[nodiscard]] u64 GetSurfaceGeneration() const noexcept {
+        return surface_generation;
+    }
+
+    /// Screen display buffers used to recognize display transfers whose destination is an LCD
+    /// framebuffer. Historical addresses are kept by the cache because games double/triple buffer.
+    void SetScreenBuffers(const Pica::FramebufferConfig* buffers) noexcept {
+        screen_buffers = buffers;
+    }
+
+    /// Automatic bottom-screen resolution. Bottom-screen render targets are learned from display
+    /// transfers whose destination is a historical LCD buffer; unknown or conflicting ranges keep
+    /// the full resolution.
+    [[nodiscard]] u32 GetResolutionScaleFactor() const noexcept {
+        return resolution_scale_factor;
+    }
+    [[nodiscard]] u32 GetBottomResolutionScaleFactor() const noexcept {
+        return BottomResolutionScaleFactor();
+    }
+    [[nodiscard]] u64 GetScreenScaleResets() const noexcept {
+        return screen_scale_resets;
+    }
+    [[nodiscard]] u32 GetScreenSourceCount() const noexcept {
+        u32 count = 0;
+        for (const ScreenSource& source : screen_sources) {
+            if (source.seen != 0 && source.screen != 0xFF) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /// A deferred display transfer that is currently represented only by its source surface.
+    struct DeferredDisplayView {
+        u64 id{};
+        SurfaceId surface_id{};
+        Common::Rectangle<u32> src_rect{};
+        Common::Rectangle<u32> dst_rect{};
+    };
+
     /// Perform hardware accelerated texture copy according to the provided configuration
     bool AccelerateTextureCopy(const Pica::DisplayTransferConfig& config);
 
     /// Perform hardware accelerated display transfer according to the provided configuration
     bool AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config);
+
+    /// Finds a deferred display transfer whose destination address matches addr. A size mismatch
+    /// is tolerated because the framebuffer config and display transfer can encode the same
+    /// screen buffer with slightly different stride/format fields.
+    bool TryGetDeferredDisplay(PAddr addr, PAddr size, DeferredDisplayView& out);
+
+    /// Marks a deferred display transfer as sampled by the LCD present pass, or clears that flag.
+    void MarkDeferredDisplay(u64 id, bool displayed);
+
+    /// Materializes deferred transfers that were never displayed at frame end. Displayed aliases
+    /// remain valid until their source is overwritten or the cache is cleared.
+    void FinishDeferredDisplays();
 
     /// Perform hardware accelerated memory fill according to the provided configuration
     bool AccelerateFill(const Pica::MemoryFillConfig& config);
@@ -166,6 +221,60 @@ public:
     /// imported PNG if there is one, and the guest texture otherwise.
     SurfaceDebugResult SaveSurfaceToPackForDebug(u32 index, const SurfaceParams& params, u32 level);
 #endif
+
+    /// Counters for display-transfer copy/blit selection and deferred-display diagnostics
+    /// (diagnostic only).
+    struct DisplayTransferDiagnostics {
+        u64 requests{};
+        u64 copy{};
+        u64 blit{};
+        u64 reject_source{};
+        u64 reject_dest{};
+        u64 reject_formats{};
+        u64 reject_extent{};
+        u64 reject_flip{};
+        u64 flip_explicit{};
+        u64 flip_tiling{};
+        u64 src_tiled_dst_linear{};
+        u64 src_linear_dst_tiled{};
+        u64 deferred{};
+        u64 deferred_materialized{};
+        u64 deferred_displayed{};
+        u64 deferred_dropped{};
+        u64 deferred_try_hit{};
+        u64 deferred_try_size_miss{};
+        u64 deferred_try_addr_miss{};
+        u64 deferred_finish_materialized{};
+        u64 deferred_write_materialized{};
+        u64 deferred_write_dt{};
+        u64 deferred_write_fill{};
+        u64 deferred_write_lookup{};
+        u64 deferred_write_subrect{};
+        u64 deferred_write_validate{};
+        u64 deferred_write_flush{};
+        u64 deferred_write_invalidate{};
+        u64 deferred_read_materialized{};
+        u64 deferred_surface_materialized{};
+        u64 deferred_clear_materialized{};
+        u64 defer_reject_screen{};
+        u64 defer_reject_tiling{};
+        u64 defer_reject_color{};
+        u64 defer_reject_samples{};
+        u64 defer_reject_format{};
+        u64 defer_reject_levels{};
+        u64 defer_reject_scale{};
+        u64 defer_reject_dst_rect{};
+        u64 defer_reject_src_rect{};
+        u64 reject_samples{};
+        u64 reject_format{};
+        u64 reject_type{};
+        u64 sequence_logs{};
+        u64 last_sequence_frame{~u64{0}};
+    };
+
+    [[nodiscard]] const DisplayTransferDiagnostics& GetDisplayTransferDiagnostics() const noexcept {
+        return display_transfer_diagnostics;
+    }
 
     /// Records how a surface was used in the current frame, while debug tracking is enabled
     void MarkDebugUsage([[maybe_unused]] SurfaceId surface_id,
@@ -419,11 +528,63 @@ private:
     SurfaceMap dirty_regions;
     PageMap cached_pages;
     u32 resolution_scale_factor;
+    u32 bottom_resolution_scale_factor{1};
     u8 sample_count;
     FramebufferParams fb_params;
     Settings::TextureFilter filter;
     bool dump_textures;
     bool use_custom_textures;
+    u64 surface_generation{};
+    DisplayTransferDiagnostics display_transfer_diagnostics{};
+    const Pica::FramebufferConfig* screen_buffers{};
+    struct ScreenBuffer {
+        PAddr addr{};
+        u32 bytes{};
+        u32 screen{};
+        u64 seen{};
+    };
+    std::array<ScreenBuffer, 16> screen_buffer_history{};
+    u64 screen_history_clock{};
+    void NoteScreenBuffers();
+    int ScreenOfBuffer(PAddr addr, PAddr size) const;
+    u32 BottomResolutionScaleFactor() const noexcept;
+    struct ScreenSource {
+        PAddr addr{};
+        PAddr end{};
+        u8 screen{0xFF}; ///< 0 = top, 1 = bottom, 2 = conflicting
+        u64 seen{};
+    };
+    std::array<ScreenSource, 16> screen_sources{};
+    u64 screen_source_clock{};
+    bool screen_scale_dirty{};
+    u64 screen_scale_resets{};
+    int ScreenOfSource(PAddr addr, PAddr size) const;
+    void RecordScreenSource(PAddr addr, PAddr end, int screen);
+    struct DeferredDisplay {
+        u64 id{};
+        SurfaceId source_id{};
+        SurfaceId dst_id{};
+        PAddr dst_addr{};
+        PAddr dst_size{};
+        PAddr src_addr{};
+        PAddr src_size{};
+        VideoCore::TextureBlit blit{};
+        int screen{-1};
+        bool displayed{};
+    };
+    /// Deferred display transfers are currently disabled in AccelerateDisplayTransfer (their
+    /// source is overwritten before present); these fields and hooks are kept so the prototype
+    /// can be re-enabled with diagnostics intact.
+    std::vector<DeferredDisplay> deferred_displays;
+    u64 next_deferred_id{1};
+    mutable u32 deferred_try_sample_logs{};
+    bool materializing_deferred{};
+    bool suppress_defer_materialize{};
+    void MaterializeDeferredEntry(DeferredDisplay entry);
+    void MaterializeDeferredForRead(PAddr addr, PAddr size);
+    void MaterializeDeferredForWrite(PAddr addr, PAddr size, u8 reason = 0);
+    void MaterializeDeferredForSurface(SurfaceId surface_id);
+    void ClearDeferredDisplays(bool materialize_undisplayed);
 #ifdef ENABLE_SURFACE_VIEWER
     struct OpenDebugOp {
         SurfaceOpRecord record;

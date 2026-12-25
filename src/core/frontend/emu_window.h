@@ -259,6 +259,11 @@ public:
         return is_secondary;
     }
 
+    /// Whether the secondary window has a visible, enabled output and should receive frames.
+    virtual bool IsSecondaryDisplayActive() const {
+        return true;
+    }
+
     /**
      * Requests for a frontend to setup a framebuffer.
      */

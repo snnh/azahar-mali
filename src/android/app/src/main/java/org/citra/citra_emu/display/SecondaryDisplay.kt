@@ -66,6 +66,7 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
 
     private val pendingUpdateRunnable = Runnable { performUpdateDisplay() }
+    private var usingHiddenDisplay = true
 
     val availableDisplays get() = getSecondaryDisplays()
     var preferredDisplayId = -1
@@ -78,15 +79,19 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
         displayManager.registerDisplayListener(this, handler)
     }
     fun updateSurface() {
-        val surface = pres?.getSurfaceHolder()?.surface
+        val currentPres = pres
+        val surface = currentPres?.getSurfaceHolder()?.surface
         if (surface != null && surface.isValid) {
+            usingHiddenDisplay = currentPres.display.displayId == vd.display.displayId
             NativeLibrary.secondarySurfaceChanged(surface)
+            NativeLibrary.setSecondaryDisplayActive(!usingHiddenDisplay)
         } else {
             Log.warning("SecondaryDisplay Attempted to update null or invalid surface")
         }
     }
 
     fun destroySurface() {
+        NativeLibrary.setSecondaryDisplayActive(false)
         NativeLibrary.secondarySurfaceDestroyed()
     }
 
@@ -158,6 +163,8 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
             secondaryDisplays.first { it.displayId == currentDisplayId }
         }
 
+        usingHiddenDisplay = displayToUse.displayId == vd.display.displayId
+
         // if our presentation is already on the right display, ignore
         if (pres?.display == displayToUse) return
 
@@ -174,9 +181,11 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
         catch (e: WindowManager.BadTokenException) {
             Log.warning("Secondary display bad token: ${e.message}")
             pres = null
+            NativeLibrary.setSecondaryDisplayActive(false)
         } catch (e: WindowManager.InvalidDisplayException) {
             Log.warning("Secondary display rejected: ${e.message}")
             pres = null
+            NativeLibrary.setSecondaryDisplayActive(false)
             // in case a rejected display is making it through the filter, add it to a list of bad
             // displays and try again
             if (displayToUse != vd.display) {
@@ -188,6 +197,7 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
 
     fun releasePresentation() {
         handler.removeCallbacks(pendingUpdateRunnable)
+        NativeLibrary.setSecondaryDisplayActive(false)
         try {
             pres?.dismiss()
         } catch (_: Exception) { }

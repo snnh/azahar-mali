@@ -40,6 +40,17 @@ u32 TransferBytesPerPixel(Pica::PixelFormat format) {
     }
 }
 
+bool Is2DOutputLeftMono() {
+#ifdef ANDROID
+    const bool two_d = Settings::values.render_3d_which_display.GetValue() ==
+                           Settings::StereoWhichDisplay::None ||
+                       Settings::values.render_3d.GetValue() == Settings::StereoRenderOption::Off;
+#else
+    const bool two_d = Settings::values.render_3d.GetValue() == Settings::StereoRenderOption::Off;
+#endif
+    return two_d && Settings::values.mono_render_option.GetValue() == Settings::MonoRenderOption::LeftEye;
+}
+
 } // Anonymous namespace
 
 void RightEyeDisabler::SetEnabled(bool enable) {
@@ -85,9 +96,15 @@ void RightEyeDisabler::ResetEye() {
 }
 
 void RightEyeDisabler::OnTopScreenSwap(PAddr left, PAddr right) {
-    // Nothing is tracked in 2D mode, where the game draws no right eye.
-    SetActive(enabled && Settings::values.disable_right_eye_render.GetValue() && right != 0 &&
-              right != left);
+    ++swaps;
+    const bool two_d_left = Is2DOutputLeftMono();
+    // In 2D output mode the extra right-eye camera is never presented, so skip its draws/fills
+    // even when the manual option is off. When the user selects right-eye mono output, keep the
+    // full stereo path so the displayed eye is not replaced with the left eye; the manual option
+    // remains useful for explicit overrides.
+    SetActive(enabled &&
+              (two_d_left || Settings::values.disable_right_eye_render.GetValue()) &&
+              right != 0 && right != left);
     if (!active) {
         return;
     }
@@ -102,9 +119,9 @@ void RightEyeDisabler::OnTopScreenSwap(PAddr left, PAddr right) {
     }
 }
 
-void RightEyeDisabler::OnDisplayTransfer(const Pica::DisplayTransferConfig& config) {
+bool RightEyeDisabler::OnDisplayTransfer(const Pica::DisplayTransferConfig& config) {
     if (!active) {
-        return;
+        return false;
     }
 
     const PAddr input = config.GetPhysicalInputAddress();
@@ -115,6 +132,7 @@ void RightEyeDisabler::OnDisplayTransfer(const Pica::DisplayTransferConfig& conf
     const auto target = gpu.impl->pica.FindDrawnTarget(input);
 
     if (AnyWithin(left_buffers, output, output_end)) {
+        ++left_transfers;
         Register(left_targets, left_target_next, target ? target->color_buffer : input);
         left_input = input;
         if (eye_color_buffer != 0 && input == eye_input) {
@@ -124,15 +142,16 @@ void RightEyeDisabler::OnDisplayTransfer(const Pica::DisplayTransferConfig& conf
                 UpdateSkippedDraws();
             }
         }
-        return;
+        return false;
     }
 
     if (!AnyWithin(right_buffers, output, output_end)) {
-        return;
+        return false;
     }
+    ++right_transfers;
     if (!target) {
         ResetEye();
-        return;
+        return false;
     }
 
     const bool again = target->color_buffer == eye_color_buffer && input == eye_input && !eye_read;
@@ -162,6 +181,11 @@ void RightEyeDisabler::OnDisplayTransfer(const Pica::DisplayTransferConfig& conf
 
     skipping = layout == Layout::Separate || layout == Layout::Split;
     UpdateSkippedDraws();
+    if (Is2DOutputLeftMono() && layout == Layout::Shared) {
+        ++skipped_transfers;
+        return true;
+    }
+    return false;
 }
 
 void RightEyeDisabler::OnTextureCopy(PAddr input) {
@@ -188,15 +212,37 @@ void RightEyeDisabler::OnTextureCopy(PAddr input) {
     }
 }
 
-bool RightEyeDisabler::ShouldAllowFill(PAddr start, PAddr end) const {
+bool RightEyeDisabler::ShouldAllowFill(PAddr start, PAddr end) {
     if (!skipping || layout == Layout::Split) {
         return true;
     }
     if (start == eye_color_buffer) {
-        return end - start < eye_color_buffer_size;
+        if (end - start < eye_color_buffer_size) {
+            return true;
+        }
+        ++skipped_fills;
+        return false;
     }
 
-    return layout == Layout::Separate || start != eye_depth_buffer;
+    if (layout == Layout::Separate || start != eye_depth_buffer) {
+        return true;
+    }
+    ++skipped_fills;
+    return false;
+}
+
+const char* RightEyeDisabler::GetLayoutName() const noexcept {
+    switch (layout) {
+    case Layout::None:
+        return "none";
+    case Layout::Shared:
+        return "shared";
+    case Layout::Separate:
+        return "separate";
+    case Layout::Split:
+        return "split";
+    }
+    return "unknown";
 }
 
 void RightEyeDisabler::UpdateSkippedDraws() {

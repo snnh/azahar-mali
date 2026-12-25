@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -33,6 +34,14 @@ public:
     void MakeCurrent() override;
 
     void DoneCurrent() override;
+
+    void SetSecondaryDisplayActive(bool active) {
+        secondary_display_active.store(active, std::memory_order_relaxed);
+    }
+
+    bool IsSecondaryDisplayActive() const override {
+        return secondary_display_active.load(std::memory_order_relaxed);
+    }
 
     virtual void TryPresenting() {}
     virtual bool WaitForFrame(std::chrono::milliseconds timeout) {
@@ -76,4 +85,5 @@ protected:
 
 private:
     std::unique_ptr<PerformanceHintSession> performance_hint;
+    std::atomic<bool> secondary_display_active{true};
 };

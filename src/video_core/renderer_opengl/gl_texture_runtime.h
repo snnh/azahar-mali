@@ -146,6 +146,9 @@ public:
         return true;
     }
 
+    /// The OpenGL backend has no deferred Vulkan renderpass clears to discard.
+    void CancelPendingClear() {}
+
     /// Uploads pixel data in staging to a rectangle region of the surface texture
     void Upload(const VideoCore::BufferTextureCopy& upload, const VideoCore::StagingData& staging);
 
@@ -248,10 +251,15 @@ private:
 
 class DebugScope {
 public:
+    /// Returns true when debug groups are recorded. Callers whose label is expensive to build
+    /// should check this first; the label is only formatted and allocated when consumed.
+    static bool Enabled(TextureRuntime& runtime);
+
     template <typename... T>
     explicit DebugScope(TextureRuntime& runtime, Common::Vec4f color,
                         fmt::format_string<T...> format, T... args)
-        : DebugScope{runtime, color, fmt::format(format, std::forward<T>(args)...)} {}
+        : DebugScope{runtime, color,
+                     Enabled(runtime) ? fmt::format(format, std::move(args)...) : std::string{}} {}
     explicit DebugScope(TextureRuntime& runtime, Common::Vec4f, std::string_view label);
     ~DebugScope();
 

@@ -345,6 +345,11 @@
     <string name="expand_to_cutout_area_description">Expands the display area to include the cutout (or notch) area.</string>
     <string name="internal_resolution">Internal Resolution</string>
     <string name="internal_resolution_description">Specifies the resolution used to render at. A high resolution will improve visual quality a lot but is also quite heavy on performance and might cause glitches in certain applications.</string>
+    <string name="top_screen_resolution">Top Screen Internal Resolution</string>
+    <string name="top_screen_resolution_description">Specifies the internal resolution used to render the top screen. A high resolution improves visual quality but is heavy on performance and may cause glitches in some applications.</string>
+    <string name="bottom_screen_resolution">Bottom Screen Internal Resolution</string>
+    <string name="bottom_screen_resolution_description">Specifies the internal resolution used to render the bottom screen. Auto adapts between 3x and 5x based on the top screen resolution; choose a fixed value if the bottom screen is the main screen or you want separate quality/performance control.</string>
+    <string name="bottom_resolution_setting_auto">Auto (Adaptive 3x-5x)</string>
     <string name="internal_resolution_setting_auto">Auto (Screen Size)</string>
     <string name="internal_resolution_setting_1x">Native (400x240)</string>
     <string name="internal_resolution_setting_2x">2x Native (800x480)</string>
@@ -1185,4 +1190,22 @@
     <string name="update_check_channel_stable">Stable</string>
     <string name="update_check_channel_prerelease">Prerelease</string>
 
+    <string name="fragment_shading_rate">Variable Rate Shading (VRS)</string>
+    <string name="fragment_shading_rate_description">Uses hardware 2x2 variable rate shading on supported Mali GPUs when internal resolution is 4x or higher. This significantly reduces fragment shading cost at high resolutions with slightly softer internal texture detail. Disable to keep per-pixel accurate shading.</string>
+    <string name="gpu_tier_check">Detect GPU capability tier</string>
+    <string name="gpu_tier_check_description">Runs a Vulkan capability probe and shows whether this device belongs to the Legacy, Modern, or Next tier. The Universal package selects the tier automatically at runtime; this check does not change any settings or start emulation.</string>
+    <string name="gpu_tier_not_detected">Tap to detect</string>
+    <string name="gpu_tier_legacy">Legacy</string>
+    <string name="gpu_tier_modern">Modern</string>
+    <string name="gpu_tier_next">Next</string>
+    <string name="gpu_tier_unknown">Unknown</string>
+    <string name="gpu_tier_supported">Supported</string>
+    <string name="gpu_tier_not_supported">Not supported</string>
+    <string name="gpu_tier_detection_result_title">GPU capability tier</string>
+    <string name="gpu_tier_detection_result_message">Detected tier: %1$s\n2x2 VRS: %2$s\nFragment shader barycentric: %3$s\nBuild profile: %4$s</string>
+    <string name="gpu_tier_probe_failed">Detection failed: Vulkan could not be initialized on this device.</string>
+    <string name="gpu_tier_build_universal">Universal (runtime detection)</string>
+    <string name="gpu_tier_build_legacy">Legacy</string>
+    <string name="gpu_tier_build_modern">Modern</string>
+    <string name="gpu_tier_build_next">Next</string>
 </resources>

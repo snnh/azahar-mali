@@ -1363,7 +1363,6 @@ void ContentFile::Cancel(FS::MediaType media_type, u64 title_id) {
 
 BundleCIAHandler::BundleCIAHandler() = default;
 
-static std::map<std::string, bool> registered_cci_files;
 static CciHandler global_cci_handler;
 
 CciHandler* getGlobalCciHandler() {
@@ -1490,10 +1489,15 @@ std::unique_ptr<FileUtil::IOFileBase> BundleCIAHandler::OpenContentFile(u64 titl
 CciHandler::CciHandler() = default;
 
 bool CciHandler::RegisterCci(const std::string& filename) {
-    if (registered_cci_files[filename]) {
-        return true;
+    {
+        std::shared_lock lock(mutex);
+        if (auto it = registered_cci_files.find(filename);
+            it != registered_cci_files.end() && it->second) {
+            return true;
+        }
     }
 
+    // File probing is slow and touches the filesystem; keep it outside the handler lock.
     FileSys::NCCHContainer ncch;
     ncch.OpenFile(filename);
     u64 title_id = 0;
@@ -1501,6 +1505,11 @@ bool CciHandler::RegisterCci(const std::string& filename) {
         return false;
     }
 
+    std::unique_lock lock(mutex);
+    if (auto it = registered_cci_files.find(filename);
+        it != registered_cci_files.end() && it->second) {
+        return true;
+    }
     for (const auto& container : cci_containers) {
         if (container.tid == title_id) {
             registered_cci_files[filename] = true;
@@ -1521,6 +1530,7 @@ bool CciHandler::RegisterCci(const std::string& filename) {
 }
 
 bool CciHandler::HasTitle(u64 title_id) const {
+    std::shared_lock lock(mutex);
     for (const auto& container : cci_containers) {
         if (container.tid == title_id) {
             return true;
@@ -1529,34 +1539,54 @@ bool CciHandler::HasTitle(u64 title_id) const {
     return false;
 }
 
-const FileSys::Ticket* CciHandler::GetTicket(u64 title_id) const {
+std::optional<FileSys::Ticket> CciHandler::GetTicket(u64 title_id) const {
+    std::shared_lock lock(mutex);
     for (const auto& container : cci_containers) {
         if (container.tid == title_id) {
-            return &container.ticket;
+            return container.ticket;
         }
     }
-    return nullptr;
+    return std::nullopt;
 }
 
-const FileSys::TitleMetadata* CciHandler::GetTitleMetadata(u64 title_id) const {
+std::optional<FileSys::TitleMetadata> CciHandler::GetTitleMetadata(u64 title_id) const {
+    std::shared_lock lock(mutex);
     for (const auto& container : cci_containers) {
         if (container.tid == title_id) {
-            return &container.tmd;
+            return container.tmd;
         }
     }
-    return nullptr;
+    return std::nullopt;
 }
 
 std::unique_ptr<FileUtil::IOFileBase> CciHandler::OpenContentFile(u64 title_id,
                                                                  u64 content_index) const {
-    for (const auto& container : cci_containers) {
-        if (container.tid == title_id) {
-            FileSys::NCCHContainer ncch;
-            ncch.OpenFile(container.filepath, 0, static_cast<u32>(content_index));
-            return ncch.GetFile()->OpenCopy();
+    std::string filepath;
+    {
+        std::shared_lock lock(mutex);
+        for (const auto& container : cci_containers) {
+            if (container.tid == title_id) {
+                filepath = container.filepath;
+                break;
+            }
         }
     }
+    if (!filepath.empty()) {
+        FileSys::NCCHContainer ncch;
+        ncch.OpenFile(filepath, 0, static_cast<u32>(content_index));
+        return ncch.GetFile()->OpenCopy();
+    }
     return std::make_unique<FileUtil::NullIOFile>();
+}
+
+std::vector<u64> CciHandler::GetTitleIds() const {
+    std::shared_lock lock(mutex);
+    std::vector<u64> ids;
+    ids.reserve(cci_containers.size());
+    for (const auto& container : cci_containers) {
+        ids.push_back(container.tid);
+    }
+    return ids;
 }
 
 InstallStatus InstallCIA(const std::string& path,
@@ -1829,8 +1859,8 @@ InstallStatus InstallFromNus(u64 title_id, int version) {
         .tmd_size = static_cast<u32>(tmd_response->size()),
         .meta_size = 0,
     };
-    for (u16 i = 0; i < content_count; ++i) {
-        fake_header.SetContentPresent(i);
+    for (std::size_t i = 0; i < content_count; ++i) {
+        fake_header.SetContentPresent(tmd.GetContentIndexByIndex(i));
     }
     std::vector<u8> header_data(sizeof(fake_header));
     std::memcpy(header_data.data(), &fake_header, sizeof(fake_header));
@@ -1916,9 +1946,8 @@ FileSys::Ticket GetTicket(u64 title_id, u64 ticket_id) {
         if (bundle_ticket) {
             return *bundle_ticket;
         }
-        bundle_ticket = global_cci_handler.GetTicket(title_id);
-        if (bundle_ticket) {
-            return *bundle_ticket;
+        if (auto cci_ticket = global_cci_handler.GetTicket(title_id)) {
+            return *cci_ticket;
         }
     }
 
@@ -1943,8 +1972,8 @@ FileSys::TitleMetadata GetTitleMetadata(Service::FS::MediaType media_type, u64 t
         if (bundle_handler->HasTitle(tid, media_type)) {
             return *bundle_handler->GetTitleMetadata(tid, media_type);
         }
-        if (global_cci_handler.HasTitle(tid)) {
-            return *global_cci_handler.GetTitleMetadata(tid);
+        if (auto tmd_opt = global_cci_handler.GetTitleMetadata(tid)) {
+            return *tmd_opt;
         }
     }
 
@@ -2183,10 +2212,11 @@ void Module::ScanForTicketsImpl() {
                 am_ticket_list.insert(std::make_pair(e.first, ticket->GetTicketID()));
             }
         }
-        for (const auto& container : global_cci_handler.cci_containers) {
-            if (am_ticket_list.find(container.tid) == am_ticket_list.end()) {
-                am_ticket_list.insert(
-                    std::make_pair(container.tid, container.ticket.GetTicketID()));
+        for (const u64 tid : global_cci_handler.GetTitleIds()) {
+            if (am_ticket_list.find(tid) == am_ticket_list.end()) {
+                if (auto ticket = global_cci_handler.GetTicket(tid)) {
+                    am_ticket_list.insert(std::make_pair(tid, ticket->GetTicketID()));
+                }
             }
         }
     }
@@ -2273,10 +2303,10 @@ void Module::ScanForTitlesImpl(Service::FS::MediaType media_type) {
                 }
             }
             if (media_type == FS::MediaType::SDMC) {
-                for (const auto& container : global_cci_handler.cci_containers) {
+                for (const u64 tid : global_cci_handler.GetTitleIds()) {
                     auto& titles = am_title_list[static_cast<u32>(media_type)];
-                    if (std::find(titles.begin(), titles.end(), container.tid) == titles.end()) {
-                        titles.push_back(container.tid);
+                    if (std::find(titles.begin(), titles.end(), tid) == titles.end()) {
+                        titles.push_back(tid);
                     }
                 }
             }

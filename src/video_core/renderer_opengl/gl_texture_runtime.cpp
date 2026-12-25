@@ -824,6 +824,10 @@ Sampler::Sampler(TextureRuntime&, VideoCore::SamplerParams params) {
 
 Sampler::~Sampler() = default;
 
+bool DebugScope::Enabled(TextureRuntime&) {
+    return Settings::values.renderer_debug.GetValue();
+}
+
 DebugScope::DebugScope(TextureRuntime& runtime, Common::Vec4f, std::string_view label)
     : local_scope_depth{Settings::values.renderer_debug ? global_scope_depth++ : 0} {
     if (!Settings::values.renderer_debug) {

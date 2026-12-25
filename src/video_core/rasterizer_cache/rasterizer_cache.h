@@ -43,6 +43,7 @@ RasterizerCache<T>::RasterizerCache(Memory::MemorySystem& memory_,
       sample_count{renderer.GetSampleCount()}, filter{Settings::values.texture_filter.GetValue()},
       dump_textures{Settings::values.dump_textures.GetValue()},
       use_custom_textures{Settings::values.custom_textures.GetValue()} {
+    bottom_resolution_scale_factor = BottomResolutionScaleFactor();
     using TextureConfig = Pica::TexturingRegs::TextureConfig;
 
     // Create null handles for all cached resources
@@ -105,11 +106,13 @@ RasterizerCache<T>::RasterizerCache(Memory::MemorySystem& memory_,
 
 template <class T>
 RasterizerCache<T>::~RasterizerCache() {
+    deferred_displays.clear();
     ClearAll(false);
 }
 
 template <class T>
 void RasterizerCache<T>::TickFrame() {
+    FinishDeferredDisplays();
     custom_tex_manager.TickFrame();
     RunGarbageCollector();
 
@@ -120,14 +123,23 @@ void RasterizerCache<T>::TickFrame() {
     }
 
     const u32 scale_factor = renderer.GetResolutionScaleFactor();
+    const u32 bottom_scale = BottomResolutionScaleFactor();
     const u32 samples = renderer.GetSampleCount();
     const bool resolution_scale_changed = resolution_scale_factor != scale_factor;
+    const bool bottom_resolution_changed = bottom_resolution_scale_factor != bottom_scale;
     const bool sample_count_changed = sample_count != samples;
     const bool use_custom_texture_changed =
         Settings::values.custom_textures.GetValue() != use_custom_textures;
+    const bool screen_scale_changed = screen_scale_dirty;
 
-    if (resolution_scale_changed || use_custom_texture_changed || sample_count_changed) {
+    if (resolution_scale_changed || bottom_resolution_changed || use_custom_texture_changed ||
+        sample_count_changed || screen_scale_changed) {
+        if (screen_scale_changed) {
+            ++screen_scale_resets;
+        }
+        screen_scale_dirty = false;
         resolution_scale_factor = scale_factor;
+        bottom_resolution_scale_factor = bottom_scale;
         sample_count = renderer.GetSampleCount();
         use_custom_textures = Settings::values.custom_textures.GetValue();
         if (use_custom_textures) {
@@ -140,6 +152,361 @@ void RasterizerCache<T>::TickFrame() {
         }
 #endif
         UnregisterAll();
+    }
+}
+
+template <class T>
+void RasterizerCache<T>::NoteScreenBuffers() {
+    if (screen_buffers == nullptr) {
+        return;
+    }
+    ++screen_history_clock;
+    for (u32 screen = 0; screen < 2; ++screen) {
+        const Pica::FramebufferConfig& fb = screen_buffers[screen];
+        const PAddr bytes = static_cast<PAddr>(fb.stride) * fb.height.Value();
+        if (bytes == 0) {
+            continue;
+        }
+        const std::array<PAddr, 4> addrs = {
+            static_cast<PAddr>(fb.address_left1), static_cast<PAddr>(fb.address_left2),
+            static_cast<PAddr>(fb.address_right1), static_cast<PAddr>(fb.address_right2),
+        };
+        for (const PAddr addr : addrs) {
+            if (addr == 0) {
+                continue;
+            }
+            auto it = std::find_if(screen_buffer_history.begin(), screen_buffer_history.end(),
+                                   [addr](const ScreenBuffer& b) { return b.addr == addr; });
+            if (it == screen_buffer_history.end()) {
+                it = std::min_element(screen_buffer_history.begin(), screen_buffer_history.end(),
+                                      [](const ScreenBuffer& a, const ScreenBuffer& b) {
+                                          return a.seen < b.seen;
+                                      });
+            }
+            *it = ScreenBuffer{addr, static_cast<u32>(bytes), screen, screen_history_clock};
+        }
+    }
+}
+
+template <class T>
+int RasterizerCache<T>::ScreenOfBuffer(PAddr addr, PAddr size) const {
+    if (size == 0) {
+        return -1;
+    }
+    const PAddr end = addr + size;
+    for (const ScreenBuffer& buffer : screen_buffer_history) {
+        if (buffer.seen == 0 || buffer.bytes == 0) {
+            continue;
+        }
+        if (addr < buffer.addr + buffer.bytes && buffer.addr < end) {
+            return static_cast<int>(buffer.screen);
+        }
+    }
+    return -1;
+}
+
+template <class T>
+u32 RasterizerCache<T>::BottomResolutionScaleFactor() const noexcept {
+    const u32 configured = Settings::values.bottom_resolution_factor.GetValue();
+    if (configured != 0) {
+        return std::min(configured, 18u);
+    }
+    if (resolution_scale_factor < 6) {
+        return resolution_scale_factor;
+    }
+    return std::clamp(resolution_scale_factor / 3, 3u, 5u);
+}
+
+template <class T>
+int RasterizerCache<T>::ScreenOfSource(PAddr addr, PAddr size) const {
+    if (size == 0) {
+        return -1;
+    }
+    const PAddr end = addr + size;
+    int result = -1;
+    for (const ScreenSource& source : screen_sources) {
+        if (source.seen == 0 || source.screen == 0xFF) {
+            continue;
+        }
+        if (addr < source.end && source.addr < end) {
+            if (source.screen > 1) {
+                return -1;
+            }
+            if (result == -1) {
+                result = static_cast<int>(source.screen);
+            } else if (result != source.screen) {
+                return -1;
+            }
+        }
+    }
+    return result;
+}
+
+template <class T>
+void RasterizerCache<T>::RecordScreenSource(PAddr addr, PAddr end, int screen) {
+    if (screen < 0 || screen > 1 || addr == 0 || end <= addr) {
+        return;
+    }
+    ++screen_source_clock;
+    bool inserted = false;
+    for (ScreenSource& source : screen_sources) {
+        if (source.seen == 0 || addr >= source.end || source.addr >= end) {
+            continue;
+        }
+        if (source.screen == static_cast<u8>(screen)) {
+            source.seen = screen_source_clock;
+            return;
+        }
+        if (source.screen != 2) {
+            const bool was_bottom = source.screen == 1;
+            source.screen = 2;
+            source.seen = screen_source_clock;
+            if (was_bottom || (screen == 1 && BottomResolutionScaleFactor() != resolution_scale_factor)) {
+                screen_scale_dirty = true;
+            }
+            LOG_INFO(HW_GPU,
+                     "Screen source conflict: addr={:#x}+{} old_screen={} new_screen={}",
+                     addr, end - addr, was_bottom ? 1 : 0, screen);
+        } else {
+            source.seen = screen_source_clock;
+        }
+        return;
+    }
+    // Insert into the least recently used free/oldest slot.
+    ScreenSource* slot = &screen_sources[0];
+    for (ScreenSource& source : screen_sources) {
+        if (source.seen == 0) {
+            slot = &source;
+            inserted = true;
+            break;
+        }
+        if (source.seen < slot->seen) {
+            slot = &source;
+        }
+    }
+    const bool replaced_bottom = !inserted && slot->screen == 1;
+    if (replaced_bottom && screen != 1 && BottomResolutionScaleFactor() != resolution_scale_factor) {
+        screen_scale_dirty = true;
+    }
+    *slot = ScreenSource{
+        .addr = addr,
+        .end = end,
+        .screen = static_cast<u8>(screen),
+        .seen = screen_source_clock,
+    };
+    if (screen == 1 && BottomResolutionScaleFactor() != resolution_scale_factor) {
+        screen_scale_dirty = true;
+    }
+    if (screen == 1) {
+        LOG_INFO(HW_GPU, "Screen source mapped: addr={:#x}+{} screen=bottom", addr, end - addr);
+    } else if (inserted || replaced_bottom) {
+        LOG_DEBUG(HW_GPU, "Screen source mapped: addr={:#x}+{} screen=top", addr, end - addr);
+    }
+}
+
+template <class T>
+void RasterizerCache<T>::MaterializeDeferredEntry(DeferredDisplay entry) {
+    if (materializing_deferred || !entry.source_id || !entry.dst_id) {
+        return;
+    }
+    const bool previous = materializing_deferred;
+    materializing_deferred = true;
+    Surface& src_surface = slot_surfaces[entry.source_id];
+    Surface& dst_surface = slot_surfaces[entry.dst_id];
+    runtime.BlitTextures(src_surface, dst_surface, entry.blit);
+    ++display_transfer_diagnostics.deferred_materialized;
+    materializing_deferred = previous;
+}
+
+template <class T>
+void RasterizerCache<T>::MaterializeDeferredForRead(PAddr addr, PAddr size) {
+    if (materializing_deferred || deferred_displays.empty() || size == 0) {
+        return;
+    }
+    const PAddr end = addr + size;
+    std::vector<DeferredDisplay> work;
+    for (auto it = deferred_displays.begin(); it != deferred_displays.end();) {
+        const bool dst_overlap =
+            addr < it->dst_addr + it->dst_size && it->dst_addr < end;
+        if (dst_overlap) {
+            work.push_back(*it);
+            it = deferred_displays.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    display_transfer_diagnostics.deferred_read_materialized += work.size();
+    for (const DeferredDisplay& entry : work) {
+        MaterializeDeferredEntry(entry);
+    }
+}
+
+template <class T>
+void RasterizerCache<T>::MaterializeDeferredForWrite(PAddr addr, PAddr size, u8 reason) {
+    if (materializing_deferred || deferred_displays.empty() || size == 0) {
+        return;
+    }
+    const PAddr end = addr + size;
+    std::vector<DeferredDisplay> work;
+    bool dropped = false;
+    for (auto it = deferred_displays.begin(); it != deferred_displays.end();) {
+        const bool dst_overlap =
+            addr < it->dst_addr + it->dst_size && it->dst_addr < end;
+        const bool src_overlap =
+            addr < it->src_addr + it->src_size && it->src_addr < end;
+        if (dst_overlap) {
+            work.push_back(*it);
+            it = deferred_displays.erase(it);
+        } else if (src_overlap) {
+            if (it->displayed) {
+                dropped = true;
+                ++display_transfer_diagnostics.deferred_dropped;
+                it = deferred_displays.erase(it);
+            } else {
+                work.push_back(*it);
+                it = deferred_displays.erase(it);
+            }
+        } else {
+            ++it;
+        }
+    }
+    (void)dropped;
+    display_transfer_diagnostics.deferred_write_materialized += work.size();
+    switch (reason) {
+    case 1: display_transfer_diagnostics.deferred_write_dt += work.size(); break;
+    case 2: display_transfer_diagnostics.deferred_write_fill += work.size(); break;
+    case 3: display_transfer_diagnostics.deferred_write_lookup += work.size(); break;
+    case 4: display_transfer_diagnostics.deferred_write_subrect += work.size(); break;
+    case 5: display_transfer_diagnostics.deferred_write_validate += work.size(); break;
+    case 6: display_transfer_diagnostics.deferred_write_flush += work.size(); break;
+    case 7: display_transfer_diagnostics.deferred_write_invalidate += work.size(); break;
+    }
+    for (const DeferredDisplay& entry : work) {
+        MaterializeDeferredEntry(entry);
+    }
+}
+
+template <class T>
+void RasterizerCache<T>::MaterializeDeferredForSurface(SurfaceId surface_id) {
+    if (materializing_deferred || deferred_displays.empty()) {
+        return;
+    }
+    std::vector<DeferredDisplay> work;
+    for (auto it = deferred_displays.begin(); it != deferred_displays.end();) {
+        const bool is_dst = it->dst_id == surface_id;
+        const bool is_src = it->source_id == surface_id;
+        if (is_dst) {
+            work.push_back(*it);
+            it = deferred_displays.erase(it);
+        } else if (is_src) {
+            if (it->displayed) {
+                ++display_transfer_diagnostics.deferred_dropped;
+                it = deferred_displays.erase(it);
+            } else {
+                work.push_back(*it);
+                it = deferred_displays.erase(it);
+            }
+        } else {
+            ++it;
+        }
+    }
+    display_transfer_diagnostics.deferred_surface_materialized += work.size();
+    for (const DeferredDisplay& entry : work) {
+        MaterializeDeferredEntry(entry);
+    }
+}
+
+template <class T>
+void RasterizerCache<T>::FinishDeferredDisplays() {
+    if (deferred_displays.empty()) {
+        return;
+    }
+    // Displayed aliases stay valid until their source is overwritten, so a static screen can
+    // keep sampling the source without a copy. Transfers that were never shown are materialized
+    // to preserve guest memory semantics.
+    std::vector<DeferredDisplay> work;
+    for (auto it = deferred_displays.begin(); it != deferred_displays.end();) {
+        if (it->displayed) {
+            ++it;
+        } else {
+            work.push_back(*it);
+            it = deferred_displays.erase(it);
+        }
+    }
+    display_transfer_diagnostics.deferred_finish_materialized += work.size();
+    for (const DeferredDisplay& entry : work) {
+        MaterializeDeferredEntry(entry);
+    }
+}
+
+template <class T>
+void RasterizerCache<T>::ClearDeferredDisplays(bool materialize_undisplayed) {
+    if (deferred_displays.empty()) {
+        return;
+    }
+    std::vector<DeferredDisplay> entries = std::move(deferred_displays);
+    deferred_displays.clear();
+    if (!materialize_undisplayed) {
+        return;
+    }
+    for (const DeferredDisplay& entry : entries) {
+        if (entry.displayed) {
+            ++display_transfer_diagnostics.deferred_dropped;
+        } else {
+            ++display_transfer_diagnostics.deferred_clear_materialized;
+            MaterializeDeferredEntry(entry);
+        }
+    }
+}
+
+template <class T>
+bool RasterizerCache<T>::TryGetDeferredDisplay(PAddr addr, PAddr size,
+                                               DeferredDisplayView& out) {
+    bool addr_matched = false;
+    for (const DeferredDisplay& entry : deferred_displays) {
+        if (addr != entry.dst_addr) {
+            continue;
+        }
+        addr_matched = true;
+        if (size != entry.dst_size) {
+            // Framebuffer config and display transfer params can describe the same screen buffer
+            // with slightly different stride/format encodings; the pending destination surface
+            // is still the buffer selected by the address, so sample its source alias directly.
+            ++display_transfer_diagnostics.deferred_try_size_miss;
+        }
+        ++display_transfer_diagnostics.deferred_try_hit;
+        out.id = entry.id;
+        out.surface_id = entry.source_id;
+        out.src_rect = entry.blit.src_rect;
+        out.dst_rect = entry.blit.dst_rect;
+        return true;
+    }
+    if (!addr_matched) {
+        ++display_transfer_diagnostics.deferred_try_addr_miss;
+        if (deferred_try_sample_logs < 8 && !deferred_displays.empty()) {
+            ++deferred_try_sample_logs;
+            LOG_INFO(Render_Vulkan,
+                     "Deferred present miss: query={:#x}+{} pending={} first={:#x}+{} last={:#x}+{}",
+                     addr, size, deferred_displays.size(), deferred_displays.front().dst_addr,
+                     deferred_displays.front().dst_size, deferred_displays.back().dst_addr,
+                     deferred_displays.back().dst_size);
+        }
+    }
+    return false;
+}
+
+template <class T>
+void RasterizerCache<T>::MarkDeferredDisplay(u64 id, bool displayed) {
+    for (DeferredDisplay& entry : deferred_displays) {
+        if (entry.id == id) {
+            if (displayed && !entry.displayed) {
+                entry.displayed = true;
+                ++display_transfer_diagnostics.deferred_displayed;
+            } else if (!displayed) {
+                entry.displayed = false;
+            }
+            return;
+        }
     }
 }
 
@@ -226,7 +593,8 @@ void RasterizerCache<T>::RemoveTextureCubeFace(SurfaceId surface_id) {
 template <class T>
 bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig& config) {
     const DebugScope scope{runtime, Common::Vec4f{0.f, 0.f, 1.f, 1.f},
-                           "RasterizerCache::AccelerateTextureCopy ({})", config.DebugName()};
+                           "RasterizerCache::AccelerateTextureCopy ({})",
+                           DebugScope::Enabled(runtime) ? config.DebugName() : std::string{}};
     DebugOpScope op_scope(*this, SurfaceOp::TextureCopy, config.GetPhysicalInputAddress(),
                           config.GetPhysicalInputAddress() + config.texture_copy.size, nullptr,
                           nullptr, {.output_addr = config.GetPhysicalOutputAddress()});
@@ -271,6 +639,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
     src_params.height = copy_size / input_width;
     src_params.size = ((src_params.height - 1) * src_params.stride) + src_params.width;
     src_params.end = src_params.addr + src_params.size;
+    MaterializeDeferredForRead(src_params.addr, src_params.size);
 
     const auto [src_surface_id, src_rect] = GetTexCopySurface(src_params);
     if (!src_surface_id) {
@@ -338,7 +707,8 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
 template <class T>
 bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) {
     const DebugScope scope{runtime, Common::Vec4f{0.f, 0.f, 1.f, 1.f},
-                           "RasterizerCache::AccelerateDisplayTransfer ({})", config.DebugName()};
+                           "RasterizerCache::AccelerateDisplayTransfer ({})",
+                           DebugScope::Enabled(runtime) ? config.DebugName() : std::string{}};
     SurfaceParams src_params;
     src_params.addr = config.GetPhysicalInputAddress();
     src_params.width = config.output_width;
@@ -351,6 +721,8 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
     DebugOpScope op_scope(*this, SurfaceOp::DisplayTransfer, src_params.addr, src_params.end,
                           nullptr, nullptr, {.output_addr = config.GetPhysicalOutputAddress()});
     op_scope.ExpectSuccess();
+    ++display_transfer_diagnostics.requests;
+    NoteScreenBuffers();
 
     SurfaceParams dst_params;
     dst_params.addr = config.GetPhysicalOutputAddress();
@@ -370,46 +742,224 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
                            Pica::BytesPerPixel(config.output_format);
     }
 
+    MaterializeDeferredForRead(src_params.addr, src_params.size);
+    const bool previous_suppress = suppress_defer_materialize;
+    suppress_defer_materialize = true;
+    struct SuppressDeferGuard {
+        bool& flag;
+        bool previous;
+        ~SuppressDeferGuard() {
+            flag = previous;
+        }
+    } suppress_guard{suppress_defer_materialize, previous_suppress};
+
     auto [src_surface_id, src_rect] = GetSurfaceSubRect(src_params, ScaleMatch::Ignore, true);
     if (!src_surface_id) {
+        ++display_transfer_diagnostics.reject_source;
         return false;
     }
 
-    dst_params.res_scale = slot_surfaces[src_surface_id].res_scale;
+    const int dst_screen = ScreenOfBuffer(dst_params.addr, dst_params.size);
+    const u32 bottom_scale = BottomResolutionScaleFactor();
+    const bool src_known_bottom =
+        ScreenOfSource(src_params.addr, src_params.size) == 1 ||
+        ScreenOfSource(slot_surfaces[src_surface_id].addr, slot_surfaces[src_surface_id].size) == 1;
+    const bool bottom_transfer =
+        dst_screen == 1 && bottom_scale != resolution_scale_factor && src_known_bottom;
+    dst_params.res_scale = bottom_transfer ? bottom_scale : slot_surfaces[src_surface_id].res_scale;
     dst_params.sample_count = slot_surfaces[src_surface_id].sample_count;
+    MaterializeDeferredForWrite(dst_params.addr, dst_params.size, 1);
 
     const auto [dst_surface_id, dst_rect] =
-        GetSurfaceSubRect(dst_params, ScaleMatch::Upscale, false);
+        GetSurfaceSubRect(dst_params, bottom_transfer ? ScaleMatch::Exact : ScaleMatch::Upscale,
+                          false);
     if (!dst_surface_id) {
+        ++display_transfer_diagnostics.reject_dest;
         return false;
     }
 
     Surface& src_surface = slot_surfaces[src_surface_id];
     Surface& dst_surface = slot_surfaces[dst_surface_id];
 
-    if (src_surface.is_tiled != dst_surface.is_tiled) {
+    const bool recorded_source =
+        dst_screen >= 0 && src_surface.is_tiled && src_surface.type == SurfaceType::Color &&
+        src_surface.sample_count == 1 && src_surface.levels == 1;
+    if (recorded_source) {
+        RecordScreenSource(src_surface.addr, src_surface.end, dst_screen);
+    }
+    const u64 sequence_frame = renderer.GetCurrentFrame();
+    const bool log_sequence =
+        display_transfer_diagnostics.sequence_logs < 256 ||
+        (sequence_frame % 600 == 0 &&
+         display_transfer_diagnostics.last_sequence_frame != sequence_frame);
+    if (log_sequence) {
+        ++display_transfer_diagnostics.sequence_logs;
+        display_transfer_diagnostics.last_sequence_frame = sequence_frame;
+        const int mapped = ScreenOfSource(src_surface.addr, src_surface.size);
+        LOG_INFO(HW_GPU,
+                 "Display transfer sequence: frame={} src={:#x}+{} {}x{} fmt={} "
+                 "src_surface={:#x}+{} src_scale={} src_known_bottom={} dst_screen={} "
+                 "dst={:#x}+{} dst_scale={} bottom_scale={} top_scale={} mapped={} recorded={} "
+                 "bottom_transfer={} screen_dirty={} resets={}",
+                 sequence_frame, src_params.addr, src_params.size, src_params.width,
+                 src_params.height, static_cast<u32>(src_params.pixel_format), src_surface.addr,
+                 src_surface.size, src_surface.res_scale, src_known_bottom, dst_screen,
+                 dst_params.addr, dst_params.size, dst_params.res_scale, BottomResolutionScaleFactor(),
+                 resolution_scale_factor, mapped, recorded_source, bottom_transfer,
+                 screen_scale_dirty, screen_scale_resets);
+    }
+
+    const bool tiling_flip = src_surface.is_tiled != dst_surface.is_tiled;
+    const bool explicit_flip = config.flip_vertically;
+    if (tiling_flip) {
+        ++display_transfer_diagnostics.flip_tiling;
+        if (src_surface.is_tiled) {
+            ++display_transfer_diagnostics.src_tiled_dst_linear;
+        } else {
+            ++display_transfer_diagnostics.src_linear_dst_tiled;
+        }
         std::swap(src_rect.top, src_rect.bottom);
     }
-    if (config.flip_vertically) {
+    if (explicit_flip) {
+        ++display_transfer_diagnostics.flip_explicit;
         std::swap(src_rect.top, src_rect.bottom);
     }
 
     if (!CheckFormatsBlittable(src_surface.pixel_format, dst_surface.pixel_format)) {
+        ++display_transfer_diagnostics.reject_formats;
         return false;
     }
 
-    const TextureBlit texture_blit = {
-        .src_level = src_surface.LevelOf(src_params.addr),
-        .dst_level = dst_surface.LevelOf(dst_params.addr),
-        .src_rect = src_rect,
-        .dst_rect = dst_rect,
-    };
-    runtime.BlitTextures(src_surface, dst_surface, texture_blit);
+    const bool same_extent = src_rect.GetWidth() == dst_rect.GetWidth() &&
+                             src_rect.GetHeight() == dst_rect.GetHeight();
+    const bool upright = src_rect.top > src_rect.bottom && dst_rect.top > dst_rect.bottom;
+    const bool copyable =
+        same_extent && upright && src_surface.sample_count == 1 &&
+        dst_surface.sample_count == 1 && src_surface.pixel_format == dst_surface.pixel_format &&
+        src_surface.type == SurfaceType::Color && dst_surface.type == SurfaceType::Color;
+    if (!same_extent) {
+        ++display_transfer_diagnostics.reject_extent;
+    }
+    if (!upright) {
+        ++display_transfer_diagnostics.reject_flip;
+    }
+    if (src_surface.sample_count != 1 || dst_surface.sample_count != 1) {
+        ++display_transfer_diagnostics.reject_samples;
+    }
+    if (src_surface.pixel_format != dst_surface.pixel_format) {
+        ++display_transfer_diagnostics.reject_format;
+    }
+    if (src_surface.type != SurfaceType::Color || dst_surface.type != SurfaceType::Color) {
+        ++display_transfer_diagnostics.reject_type;
+    }
+    bool deferred = false;
+    DeferredDisplay pending{};
+    if (copyable) {
+        ++display_transfer_diagnostics.copy;
+        const TextureCopy texture_copy = {
+            .src_level = src_surface.LevelOf(src_params.addr),
+            .dst_level = dst_surface.LevelOf(dst_params.addr),
+            .src_offset = {src_rect.left, src_rect.bottom},
+            .dst_offset = {dst_rect.left, dst_rect.bottom},
+            .extent = {src_rect.GetWidth(), src_rect.GetHeight()},
+        };
+        runtime.CopyTextures(src_surface, dst_surface, texture_copy);
+    } else {
+        const TextureBlit texture_blit = {
+            .src_level = src_surface.LevelOf(src_params.addr),
+            .dst_level = dst_surface.LevelOf(dst_params.addr),
+            .src_rect = src_rect,
+            .dst_rect = dst_rect,
+        };
+        const int screen = ScreenOfBuffer(dst_params.addr, dst_params.size);
+        // Source render targets are overwritten in the next frame before the transferred LCD
+        // buffer is presented (double-buffered LCD with a one-frame presentation lag), so the
+        // deferred alias is always materialized before present. Keep the path disabled until
+        // source images can be retained across the lag without a copy.
+        constexpr bool defer_display_enabled = false;
+        const bool can_defer =
+            defer_display_enabled && screen >= 0 && src_surface.is_tiled && !dst_surface.is_tiled &&
+            src_surface.type == SurfaceType::Color && dst_surface.type == SurfaceType::Color &&
+            src_surface.sample_count == 1 && dst_surface.sample_count == 1 &&
+            src_surface.pixel_format == dst_surface.pixel_format &&
+            src_surface.levels == 1 && dst_surface.levels == 1 &&
+            src_surface.res_scale == dst_surface.res_scale &&
+            dst_rect == dst_surface.GetScaledRect() &&
+            src_rect.GetWidth() == src_surface.GetScaledWidth() &&
+            src_rect.GetHeight() == src_surface.GetScaledHeight() &&
+            same_extent;
+        if (can_defer) {
+            // The destination is an LCD screen buffer and the transfer is a full-surface
+            // tiled-to-linear flip. Keep the tiled source as the display alias instead of
+            // copying the entire screen; it is materialized before any non-display use or
+            // source overwrite, and dropped once the present pass has sampled it.
+            if constexpr (requires(Surface& surface) { surface.FlushPendingClear(); }) {
+                src_surface.FlushPendingClear();
+                dst_surface.FlushPendingClear();
+            }
+            pending = DeferredDisplay{
+                .id = next_deferred_id++,
+                .source_id = src_surface_id,
+                .dst_id = dst_surface_id,
+                .dst_addr = dst_params.addr,
+                .dst_size = dst_params.size,
+                .src_addr = src_params.addr,
+                .src_size = src_params.size,
+                .blit = texture_blit,
+                .screen = screen,
+                .displayed = false,
+            };
+            ++display_transfer_diagnostics.deferred;
+            if (display_transfer_diagnostics.deferred <= 8) {
+                LOG_INFO(Render_Vulkan,
+                         "Deferred add: dst={:#x}+{} src={:#x}+{} rect={}x{} screen={} res_scale={} fmt={}",
+                         pending.dst_addr, pending.dst_size, pending.src_addr, pending.src_size,
+                         src_rect.GetWidth(), src_rect.GetHeight(), screen,
+                         src_surface.res_scale, static_cast<u32>(src_surface.pixel_format));
+            }
+            deferred = true;
+        } else {
+            ++display_transfer_diagnostics.blit;
+            if (screen < 0) {
+                ++display_transfer_diagnostics.defer_reject_screen;
+            }
+            if (!(src_surface.is_tiled && !dst_surface.is_tiled)) {
+                ++display_transfer_diagnostics.defer_reject_tiling;
+            }
+            if (src_surface.type != SurfaceType::Color ||
+                dst_surface.type != SurfaceType::Color) {
+                ++display_transfer_diagnostics.defer_reject_color;
+            }
+            if (src_surface.sample_count != 1 || dst_surface.sample_count != 1) {
+                ++display_transfer_diagnostics.defer_reject_samples;
+            }
+            if (src_surface.pixel_format != dst_surface.pixel_format) {
+                ++display_transfer_diagnostics.defer_reject_format;
+            }
+            if (src_surface.levels != 1 || dst_surface.levels != 1) {
+                ++display_transfer_diagnostics.defer_reject_levels;
+            }
+            if (src_surface.res_scale != dst_surface.res_scale) {
+                ++display_transfer_diagnostics.defer_reject_scale;
+            }
+            if (dst_rect != dst_surface.GetScaledRect()) {
+                ++display_transfer_diagnostics.defer_reject_dst_rect;
+            }
+            if (src_rect.GetWidth() != src_surface.GetScaledWidth() ||
+                src_rect.GetHeight() != src_surface.GetScaledHeight()) {
+                ++display_transfer_diagnostics.defer_reject_src_rect;
+            }
+            runtime.BlitTextures(src_surface, dst_surface, texture_blit);
+        }
+    }
     MarkDebugUsage(src_surface, SurfaceUsageBits::TransferSource);
     MarkDebugUsage(dst_surface, SurfaceUsageBits::TransferDest);
     RecordDebugOp(SurfaceOp::Blit, dst_params.addr, dst_params.end, &dst_surface, &src_surface);
 
     InvalidateRegion(dst_params.addr, dst_params.size, dst_surface_id);
+    if (deferred) {
+        deferred_displays.push_back(pending);
+    }
     op_scope.Succeed();
     return true;
 }
@@ -417,13 +967,15 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
 template <class T>
 bool RasterizerCache<T>::AccelerateFill(const Pica::MemoryFillConfig& config) {
     const DebugScope scope{runtime, Common::Vec4f{1.f, 0.f, 1.f, 1.f},
-                           "RasterizerCache::AccelerateFill ({})", config.DebugName()};
+                           "RasterizerCache::AccelerateFill ({})",
+                           DebugScope::Enabled(runtime) ? config.DebugName() : std::string{}};
 
     SurfaceParams params;
     params.addr = config.GetStartAddress();
     params.end = config.GetEndAddress();
     params.size = params.end - params.addr;
     params.type = SurfaceType::Fill;
+    MaterializeDeferredForWrite(params.addr, params.size, 2);
     params.res_scale = std::numeric_limits<u16>::max();
     DebugOpScope op_scope(*this, SurfaceOp::MemoryFill, params.addr, params.end, nullptr, nullptr,
                           {.fill_value = config.value_32bit});
@@ -569,6 +1121,9 @@ SurfaceId RasterizerCache<T>::GetSurface(const SurfaceParams& params, ScaleMatch
     if (params.addr == 0 || params.height * params.width == 0) {
         return {};
     }
+    if (!suppress_defer_materialize) {
+        MaterializeDeferredForWrite(params.addr, params.size, 3);
+    }
     // Use GetSurfaceSubRect instead
     ASSERT(params.width == params.stride);
     ASSERT(!params.is_tiled || (params.width % 8 == 0 && params.height % 8 == 0));
@@ -594,6 +1149,9 @@ typename RasterizerCache<T>::SurfaceRect_Tuple RasterizerCache<T>::GetSurfaceSub
     const SurfaceFlagBits& create_initial_flags) {
     if (params.addr == 0 || params.height * params.width == 0) {
         return std::make_pair(SurfaceId{}, Common::Rectangle<u32>{});
+    }
+    if (!suppress_defer_materialize) {
+        MaterializeDeferredForWrite(params.addr, params.size, 4);
     }
 
     // Attempt to find encompassing surface
@@ -853,6 +1411,25 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
     depth_params.addr = config.GetDepthBufferPhysicalAddress();
     depth_params.pixel_format = PixelFormatFromDepthFormat(config.depth_format);
     depth_params.UpdateParams();
+
+    const u32 bottom_scale = BottomResolutionScaleFactor();
+    if (bottom_scale != resolution_scale_factor) {
+        const int color_screen =
+            using_color_fb ? ScreenOfSource(color_params.addr, color_params.size) : -1;
+        const int depth_screen =
+            using_depth_fb ? ScreenOfSource(depth_params.addr, depth_params.size) : -1;
+        if (color_screen == 1 && depth_screen != 0) {
+            color_params.res_scale = bottom_scale;
+            if (depth_screen == -1) {
+                depth_params.res_scale = bottom_scale;
+            }
+        } else if (depth_screen == 1 && color_screen != 0) {
+            depth_params.res_scale = bottom_scale;
+            if (color_screen == -1) {
+                color_params.res_scale = bottom_scale;
+            }
+        }
+    }
 
     auto color_vp_interval = color_params.GetSubRectInterval(viewport_clamped);
     auto depth_vp_interval = depth_params.GetSubRectInterval(viewport_clamped);
@@ -1127,6 +1704,9 @@ template <class T>
 void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 size) {
     if (size == 0) [[unlikely]] {
         return;
+    }
+    if (!suppress_defer_materialize) {
+        MaterializeDeferredForWrite(addr, size, 5);
     }
 
     const SurfaceInterval validate_interval(addr, addr + size);
@@ -1557,6 +2137,7 @@ bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfacePar
 
 template <class T>
 void RasterizerCache<T>::ClearAll(bool flush) {
+    ClearDeferredDisplays(true);
     DebugOpScope op_scope(*this, SurfaceOp::ClearAll, 0, 0xFFFFFFFF);
     const auto flush_interval = PageMap::interval_type::right_open(0x0, 0xFFFFFFFF);
     // Force flush all surfaces from the cache
@@ -1578,12 +2159,16 @@ void RasterizerCache<T>::ClearAll(bool flush) {
     cached_pages -= flush_interval;
     dirty_regions.clear();
     page_table.clear();
+    ++surface_generation;
 }
 
 template <class T>
 void RasterizerCache<T>::FlushRegion(PAddr addr, u32 size, SurfaceId flush_surface_id) {
     if (size == 0) [[unlikely]] {
         return;
+    }
+    if (!suppress_defer_materialize) {
+        MaterializeDeferredForWrite(addr, size, 6);
     }
 
     const SurfaceInterval flush_interval(addr, addr + size);
@@ -1639,6 +2224,9 @@ template <class T>
 void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region_owner_id) {
     if (size == 0) [[unlikely]] {
         return;
+    }
+    if (!suppress_defer_materialize) {
+        MaterializeDeferredForWrite(addr, size, 7);
     }
 
     const SurfaceInterval invalid_interval(addr, addr + size);
@@ -1752,6 +2340,9 @@ SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
                      &surface, nullptr, {});
     }
 #endif
+    // A recycled surface may still carry a deferred clear from its previous lifetime; its new
+    // contents are either validated from memory or replaced by the next render target clear.
+    surface.CancelPendingClear();
     if ((params.res_scale > surface.res_scale) || (params.sample_count > surface.sample_count)) {
         // Texture is going to be upscaled, remove any previous framebuffer references
         RemoveFramebuffers(surface_id);
@@ -1778,6 +2369,10 @@ void RasterizerCache<T>::RegisterSurface(SurfaceId surface_id) {
 
 template <class T>
 void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
+    if (!materializing_deferred) {
+        MaterializeDeferredForSurface(surface_id);
+    }
+    ++surface_generation;
     Surface& surface = slot_surfaces[surface_id];
     ASSERT_MSG(True(surface.flags & SurfaceFlagBits::Registered),
                "Trying to unregister an already unregistered surface");
@@ -1818,6 +2413,7 @@ void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
 
 template <class T>
 void RasterizerCache<T>::UnregisterAll() {
+    FinishDeferredDisplays();
     DebugOpScope op_scope(*this, SurfaceOp::UnregisterAll, 0, 0xFFFFFFFF);
     FlushAll();
     for (auto& [page, surfaces] : page_table) {

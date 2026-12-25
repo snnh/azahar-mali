@@ -2,6 +2,8 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <functional>
+
 #include "common/alignment.h"
 #include "common/literals.h"
 #include "common/logging/log.h"
@@ -34,6 +36,9 @@ using namespace Common::Literals;
 using namespace Pica::Shader::Generator;
 
 constexpr u64 STREAM_BUFFER_SIZE = 64_MiB;
+// 2x2 VRS keeps enough shading resolution at normal scales while cutting the
+// fragment workload substantially once the render target reaches 4x native.
+constexpr u32 MIN_VRS_RESOLUTION_SCALE = 4;
 constexpr u64 UNIFORM_BUFFER_SIZE = 8_MiB;
 constexpr u64 TEXTURE_BUFFER_SIZE = 2_MiB;
 
@@ -77,6 +82,7 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
                         TextureBufferSize(instance)},
       async_shaders{Settings::values.async_shader_compilation.GetValue()} {
 
+    res_cache.SetScreenBuffers(pica.regs.framebuffer_config);
     vertex_buffers.fill(stream_buffer.Handle());
 
     // Query uniform buffer alignment.
@@ -110,7 +116,7 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
         .range = VK_WHOLE_SIZE,
     });
 
-    scheduler.RegisterOnSubmit([&renderpass_cache] { renderpass_cache.EndRendering(); });
+    scheduler.RegisterOnSubmit([&renderpass_cache] { renderpass_cache.EndRendering(RenderPassFlushReason::Submit); });
 
     // Prepare the static buffer descriptor set.
     const auto buffer_set = pipeline_cache.Acquire(DescriptorHeapType::Buffer);
@@ -141,13 +147,187 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
     update_queue.Flush();
 }
 
-RasterizerVulkan::~RasterizerVulkan() = default;
+std::size_t RasterizerVulkan::TextureDescriptorKeyHash(const TextureDescriptorKey& key) {
+    std::size_t hash = 0;
+    const auto combine = [&hash](auto handle) {
+        const std::size_t value = std::hash<decltype(handle)>{}(handle);
+        hash ^= value + 0x9e3779b9U + (hash << 6) + (hash >> 2);
+    };
+    for (std::size_t i = 0; i < key.views.size(); ++i) {
+        combine(static_cast<VkImageView>(key.views[i]));
+        combine(static_cast<VkSampler>(key.samplers[i]));
+    }
+    return hash;
+}
+
+std::size_t RasterizerVulkan::UtilityDescriptorKeyHash(const UtilityDescriptorKey& key) {
+    return std::hash<VkImageView>{}(static_cast<VkImageView>(key.view));
+}
+
+void RasterizerVulkan::RefreshDescriptorCacheGeneration() {
+    const u64 generation = res_cache.GetSurfaceGeneration();
+    if (descriptor_cache_generation != generation) {
+        descriptor_cache_generation = generation;
+        InvalidateDescriptorCaches();
+    }
+}
+
+void RasterizerVulkan::FlushTextureDescriptorCache() {
+    if (!texture_descriptor_cache_dirty) {
+        return;
+    }
+    for (auto& entry : texture_descriptor_cache) {
+        if (!entry.valid) {
+            continue;
+        }
+        pipeline_cache.UnpinDescriptorSet(DescriptorHeapType::Texture, entry.set);
+        entry = {};
+    }
+    texture_descriptor_cache_dirty = false;
+}
+
+void RasterizerVulkan::FlushUtilityDescriptorCache() {
+    if (!utility_descriptor_cache_dirty) {
+        return;
+    }
+    for (auto& entry : utility_descriptor_cache) {
+        if (!entry.valid) {
+            continue;
+        }
+        pipeline_cache.UnpinDescriptorSet(DescriptorHeapType::Utility, entry.set);
+        entry = {};
+    }
+    utility_descriptor_cache_dirty = false;
+}
+
+RasterizerVulkan::~RasterizerVulkan() {
+    if (texture_descriptor_cache_hits != 0 || texture_descriptor_cache_misses != 0 ||
+        utility_descriptor_cache_hits != 0 || utility_descriptor_cache_misses != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Descriptor cache: texture hits={} misses={} utility hits={} misses={}",
+                 texture_descriptor_cache_hits, texture_descriptor_cache_misses,
+                 utility_descriptor_cache_hits, utility_descriptor_cache_misses);
+    }
+    if (overwrite_hint_color != 0 || overwrite_hint_depth != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Overwrite raster: hint_color={} accept_color={} hint_depth={} accept_depth={} "
+                 "reject_placement={} reject_partial={} reject_write={}",
+                 overwrite_hint_color, overwrite_accept_color, overwrite_hint_depth,
+                 overwrite_accept_depth, overwrite_reject_placement, overwrite_reject_partial,
+                 overwrite_reject_write);
+    }
+    const auto& dt = res_cache.GetDisplayTransferDiagnostics();
+    if (dt.requests != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Display transfer: requests={} copy={} blit={} deferred={} "
+                 "deferred_materialized={} deferred_displayed={} deferred_dropped={} "
+                 "reject_source={} reject_dest={} reject_formats={} reject_extent={} "
+                 "reject_flip={} flip_explicit={} flip_tiling={} src_tiled_dst_linear={} "
+                 "src_linear_dst_tiled={} reject_samples={} reject_format={} reject_type={}",
+                 dt.requests, dt.copy, dt.blit, dt.deferred, dt.deferred_materialized,
+                 dt.deferred_displayed, dt.deferred_dropped, dt.reject_source, dt.reject_dest,
+                 dt.reject_formats, dt.reject_extent, dt.reject_flip, dt.flip_explicit,
+                 dt.flip_tiling, dt.src_tiled_dst_linear, dt.src_linear_dst_tiled,
+                 dt.reject_samples, dt.reject_format, dt.reject_type);
+    }
+    if (dt_dest_top != 0 || dt_dest_bottom != 0 || dt_dest_other != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Display transfer dest: top_screen={} bottom_screen={} other={} "
+                 "(historical screen buffers)",
+                 dt_dest_top, dt_dest_bottom, dt_dest_other);
+    }
+    if (dt_src_top != 0 || dt_src_bottom != 0 || dt_src_other != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Display transfer src: top_screen={} bottom_screen={} other={} "
+                 "(historical screen buffers)",
+                 dt_src_top, dt_src_bottom, dt_src_other);
+    }
+    const u32 top_scale = res_cache.GetResolutionScaleFactor();
+    const u32 bottom_scale = res_cache.GetBottomResolutionScaleFactor();
+    if (bottom_scale != top_scale || res_cache.GetScreenSourceCount() != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Screen resolution: top_scale={} bottom_scale={} mapped_sources={} resets={} "
+                 "sequence_logs={}",
+                 top_scale, bottom_scale, res_cache.GetScreenSourceCount(),
+                 res_cache.GetScreenScaleResets(), dt.sequence_logs);
+    }
+    if (dt.deferred != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Deferred display: try_hit={} try_size_miss={} try_addr_miss={} "
+                 "finish={} write={} read={} surface={} clear={} reject_screen={} "
+                 "reject_tiling={} reject_color={} reject_samples={} reject_format={} "
+                 "reject_levels={} reject_scale={} reject_dst_rect={} reject_src_rect={}",
+                 dt.deferred_try_hit, dt.deferred_try_size_miss, dt.deferred_try_addr_miss,
+                 dt.deferred_finish_materialized, dt.deferred_write_materialized,
+                 dt.deferred_read_materialized, dt.deferred_surface_materialized,
+                 dt.deferred_clear_materialized, dt.defer_reject_screen,
+                 dt.defer_reject_tiling, dt.defer_reject_color, dt.defer_reject_samples,
+                 dt.defer_reject_format, dt.defer_reject_levels, dt.defer_reject_scale,
+                 dt.defer_reject_dst_rect, dt.defer_reject_src_rect);
+        LOG_INFO(Render_Vulkan,
+                 "Deferred write source: dt={} fill={} lookup={} subrect={} validate={} flush={} "
+                 "invalidate={}",
+                 dt.deferred_write_dt, dt.deferred_write_fill, dt.deferred_write_lookup,
+                 dt.deferred_write_subrect, dt.deferred_write_validate, dt.deferred_write_flush,
+                 dt.deferred_write_invalidate);
+    }
+}
+
+void RasterizerVulkan::NoteDtScreenBuffers() {
+    ++dt_screen_clock;
+    for (u32 screen = 0; screen < 2; ++screen) {
+        const Pica::FramebufferConfig& fb = pica.regs.framebuffer_config[screen];
+        const PAddr bytes = static_cast<PAddr>(fb.stride) * fb.height.Value();
+        if (bytes == 0) {
+            continue;
+        }
+        const std::array<PAddr, 4> addrs = {
+            static_cast<PAddr>(fb.address_left1), static_cast<PAddr>(fb.address_left2),
+            static_cast<PAddr>(fb.address_right1), static_cast<PAddr>(fb.address_right2),
+        };
+        for (const PAddr addr : addrs) {
+            if (addr == 0) {
+                continue;
+            }
+            auto it = std::ranges::find(dt_screen_buffers, addr, &DtScreenBuffer::addr);
+            if (it == dt_screen_buffers.end()) {
+                it = std::ranges::min_element(dt_screen_buffers, {}, &DtScreenBuffer::seen);
+            }
+            *it = DtScreenBuffer{
+                .addr = addr,
+                .bytes = bytes,
+                .screen = screen,
+                .seen = dt_screen_clock,
+            };
+        }
+    }
+}
+
+bool RasterizerVulkan::DtScreenBufferOverlaps(PAddr addr, PAddr size, u32 screen) const {
+    if (size == 0) {
+        return false;
+    }
+    const PAddr end = addr + size;
+    for (const DtScreenBuffer& buffer : dt_screen_buffers) {
+        if (buffer.seen == 0 || buffer.screen != screen || buffer.bytes == 0) {
+            continue;
+        }
+        if (addr < buffer.addr + buffer.bytes && buffer.addr < end) {
+            return true;
+        }
+    }
+    return false;
+}
 
 void RasterizerVulkan::SavePipelineCache() {
     pipeline_cache.RequestSaveDriverPipelineCache();
 }
 
 void RasterizerVulkan::TickFrame() {
+    display_alias_sources.clear();
+    InvalidateDescriptorCaches();
+    FlushTextureDescriptorCache();
+    FlushUtilityDescriptorCache();
     scheduler.WaitWorker();
     res_cache.TickFrame();
 }
@@ -554,6 +734,11 @@ void RasterizerVulkan::SetupIndexArray() {
         });
 }
 
+void RasterizerVulkan::NoteDrawOverwrites(bool color, bool depth) {
+    next_draw_overwrites_color = color;
+    next_draw_overwrites_depth = depth;
+}
+
 void RasterizerVulkan::DrawTriangles() {
     if (vertex_batch.empty()) {
         return;
@@ -595,9 +780,56 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         return true;
     }
 
+    // Overwrite hints describe every pixel of the render area. With multiple viewport wraps the
+    // render area is the union of several rectangles that need not all be drawn. The render area
+    // covers the full framebuffer attachment, so the draw must also cover that whole attachment;
+    // a smaller viewport cannot discard pixels outside its reach.
+    const bool single_placement = fb_helper.Placements().size() == 1;
+    const Common::Rectangle<u32> full_target{0, framebuffer->GetHeight(),
+                                             framebuffer->GetWidth(), 0};
+    const bool covers_target = draw_rect == full_target;
+    const bool overwrites_color = single_placement && covers_target &&
+                                  next_draw_overwrites_color && write_color_fb &&
+                                  !shadow_rendering;
+    const bool overwrites_depth = single_placement && covers_target &&
+                                  next_draw_overwrites_depth && write_depth_fb &&
+                                  !shadow_rendering;
+    if (next_draw_overwrites_color) {
+        ++overwrite_hint_color;
+    }
+    if (next_draw_overwrites_depth) {
+        ++overwrite_hint_depth;
+    }
+    if ((next_draw_overwrites_color && !overwrites_color) ||
+        (next_draw_overwrites_depth && !overwrites_depth)) {
+        if (!single_placement) {
+            ++overwrite_reject_placement;
+        } else if (!covers_target) {
+            ++overwrite_reject_partial;
+        } else {
+            ++overwrite_reject_write;
+        }
+    }
+    if (overwrites_color) {
+        ++overwrite_accept_color;
+    }
+    if (overwrites_depth) {
+        ++overwrite_accept_depth;
+    }
+
     pipeline_info.state.attachments.color = framebuffer->Format(SurfaceType::Color);
     pipeline_info.state.attachments.depth = framebuffer->Format(SurfaceType::Depth);
     pipeline_info.state.attachments.sample_count = framebuffer->Samples();
+
+    // Variable-rate shading is only a win on the GPU-bound high-resolution path.
+    // Shadow render targets and multisampled framebuffers stay at full rate.
+    const bool use_vrs =
+        instance.GetGpuTier() != GpuTier::Legacy &&
+        instance.IsFragmentShadingRateSupported() &&
+        Settings::values.fragment_shading_rate.GetValue() && !shadow_rendering &&
+        framebuffer->Samples() == 1 && framebuffer->Scale() >= MIN_VRS_RESOLUTION_SCALE &&
+        regs.rasterizer.scissor_test.mode != Pica::RasterizerRegs::ScissorMode::Exclude;
+    pipeline_info.state.rasterization.fragment_shading_rate.Assign(use_vrs);
 
     // Update scissor uniforms
     const auto [scissor_x1, scissor_y2, scissor_x2, scissor_y1] = fb_helper.Scissor();
@@ -615,16 +847,65 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     SyncTextureUnits(framebuffer);
     SyncUtilityTextures(framebuffer);
 
+    // Include-mode scissor is cheaper as a host scissor than a per-fragment discard. Exclude-mode
+    // still needs the shader test because it punches a hole inside the draw rectangle.
+    const bool host_scissor =
+        regs.rasterizer.scissor_test.mode == Pica::RasterizerRegs::ScissorMode::Include;
+
     // Sync and bind the shader
-    pipeline_cache.UseFragmentShader(regs, user_config);
+    pipeline_cache.UseFragmentShader(regs, user_config, host_scissor);
 
     // Sync the LUTs within the texture buffer
     SyncAndUploadLUTs();
     SyncAndUploadLUTsLF();
     UploadUniforms(accelerate);
 
+    // Deferred full-surface clears are applied by this renderpass's load operation instead of a
+    // separate transfer clear. Sampling above may have materialized a clear already, so query
+    // them right before the pass starts.
+    const bool has_color_attachment =
+        framebuffer->Format(SurfaceType::Color) != VideoCore::PixelFormat::Invalid;
+    const bool has_depth_attachment =
+        framebuffer->Format(SurfaceType::Depth) != VideoCore::PixelFormat::Invalid;
+    vk::ClearValue color_clear{};
+    vk::ClearValue depth_clear{};
+    const auto fetch_pending_clear = [&](VideoCore::SurfaceId surface_id, u32 level,
+                                         vk::ClearValue& out_clear) {
+        if (!surface_id || level != 0) {
+            return false;
+        }
+        Surface& surface = res_cache.GetSurface(surface_id);
+        if (!surface.HasPendingClear()) {
+            return false;
+        }
+        if (framebuffer->GetWidth() != surface.GetScaledWidth() ||
+            framebuffer->GetHeight() != surface.GetScaledHeight()) {
+            surface.FlushPendingClear();
+            return false;
+        }
+        out_clear = surface.PendingClearValue();
+        return true;
+    };
+    const bool clear_color =
+        has_color_attachment &&
+        fetch_pending_clear(framebuffer->color_id, framebuffer->color_level, color_clear);
+    const bool clear_depth =
+        has_depth_attachment &&
+        fetch_pending_clear(framebuffer->depth_id, framebuffer->depth_level, depth_clear);
+
     // Begin rendering
-    renderpass_cache.BeginRendering(framebuffer);
+    const bool depth_tested =
+        pipeline_info.state.depth_stencil.depth_test_enable.Value() != 0;
+    renderpass_cache.BeginRendering(framebuffer, overwrites_color, overwrites_depth,
+                                    clear_color ? &color_clear : nullptr,
+                                    clear_depth ? &depth_clear : nullptr, draw_rect,
+                                    depth_tested, write_depth_fb);
+    if (clear_color) {
+        res_cache.GetSurface(framebuffer->color_id).ConsumePendingClear();
+    }
+    if (clear_depth) {
+        res_cache.GetSurface(framebuffer->depth_id).ConsumePendingClear();
+    }
 
     // Draw the vertex batch once for every viewport wrap
     bool succeeded = true;
@@ -637,6 +918,21 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
             viewport.y + viewport.height,
         };
         pipeline_info.dynamic_info.scissor = rect;
+        if (host_scissor) {
+            const s32 left =
+                std::clamp(scissor_x1, static_cast<s32>(rect.left), static_cast<s32>(rect.right));
+            const s32 right =
+                std::max(left, std::clamp(scissor_x2, static_cast<s32>(rect.left),
+                                          static_cast<s32>(rect.right)));
+            const s32 bottom =
+                std::clamp(scissor_y1, static_cast<s32>(rect.bottom), static_cast<s32>(rect.top));
+            const s32 top =
+                std::max(bottom, std::clamp(scissor_y2, static_cast<s32>(rect.bottom),
+                                            static_cast<s32>(rect.top)));
+            pipeline_info.dynamic_info.scissor =
+                Common::Rectangle<u32>{static_cast<u32>(left), static_cast<u32>(top),
+                                       static_cast<u32>(right), static_cast<u32>(bottom)};
+        }
 
         if (accelerate) {
             succeeded = AccelerateDrawBatchInternal(is_indexed);
@@ -668,86 +964,124 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
 void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
     using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
 
+    RefreshDescriptorCacheGeneration();
+    FlushTextureDescriptorCache();
+
     const auto pica_textures = regs.texturing.GetTextures();
-    const auto texture_set = pipeline_cache.Acquire(DescriptorHeapType::Texture);
+    const vk::Sampler null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID).Handle();
+    const vk::ImageView color_view = framebuffer->ImageView(SurfaceType::Color);
+
+    const auto null_texture_view = [&](bool cube) -> vk::ImageView {
+        if (instance.IsNullDescriptorSupported()) {
+            return {};
+        }
+        Surface& null_surface = res_cache.GetSurface(
+            cube ? VideoCore::NULL_SURFACE_CUBE_ID : VideoCore::NULL_SURFACE_ID);
+        return null_surface.ImageView();
+    };
+
+    std::array<vk::ImageView, 4> views{};
+    std::array<vk::Sampler, 4> samplers{};
+    bool texture0_cube = false;
+    bool texture0_shadow_cube = false;
 
     for (u32 texture_index = 0; texture_index < pica_textures.size(); ++texture_index) {
         const auto& texture = pica_textures[texture_index];
 
         // If the texture unit is disabled bind a null surface to it
         if (!texture.enabled) {
-            switch (texture.config.type.Value()) {
-            case TextureType::TextureCube:
-            case TextureType::ShadowCube: {
-                const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID);
-                if (instance.IsNullDescriptorSupported()) {
-                    update_queue.AddImageSampler(texture_set, texture_index, 0, vk::ImageView{},
-                                                 null_sampler.Handle());
-                } else {
-                    Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_CUBE_ID);
-                    update_queue.AddImageSampler(texture_set, texture_index, 0,
-                                                 null_surface.ImageView(), null_sampler.Handle());
-                }
-                break;
-            }
-            default: {
-                const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID);
-                if (instance.IsNullDescriptorSupported()) {
-                    update_queue.AddImageSampler(texture_set, texture_index, 0, vk::ImageView{},
-                                                 null_sampler.Handle());
-                } else {
-                    Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
-                    update_queue.AddImageSampler(texture_set, texture_index, 0,
-                                                 null_surface.ImageView(), null_sampler.Handle());
-                }
-                break;
-            }
-            }
+            const auto type = texture.config.type.Value();
+            const bool cube = type == TextureType::TextureCube || type == TextureType::ShadowCube;
+            views[texture_index] = null_texture_view(cube);
+            samplers[texture_index] = null_sampler;
             continue;
         }
 
         // Handle special tex0 configurations
         if (texture_index == 0) {
-            switch (texture.config.type.Value()) {
-            case TextureType::Shadow2D: {
+            const auto type = texture.config.type.Value();
+            if (type == TextureType::Shadow2D) {
                 Surface& surface = res_cache.GetTextureSurface(texture);
                 Sampler& sampler = res_cache.GetSampler(texture.config);
                 surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
-                update_queue.AddImageSampler(texture_set, texture_index, 0, surface.StorageView(),
-                                             sampler.Handle());
+                views[0] = surface.StorageView();
+                samplers[0] = sampler.Handle();
                 continue;
             }
-            case TextureType::ShadowCube: {
-                BindShadowCube(texture, texture_set);
+            if (type == TextureType::ShadowCube || type == TextureType::TextureCube) {
+                texture0_cube = true;
+                texture0_shadow_cube = type == TextureType::ShadowCube;
                 continue;
-            }
-            case TextureType::TextureCube: {
-                BindTextureCube(texture, texture_set);
-                continue;
-            }
-            default:
-                break;
             }
         }
 
         // Bind the texture provided by the rasterizer cache
         Surface& surface = res_cache.GetTextureSurface(texture);
         Sampler& sampler = res_cache.GetSampler(texture.config);
-        const vk::ImageView color_view = framebuffer->ImageView(SurfaceType::Color);
         const bool is_feedback_loop = color_view == surface.FramebufferView();
-        const vk::ImageView texture_view =
-            is_feedback_loop ? surface.CopyImageView() : surface.ImageView();
-        update_queue.AddImageSampler(texture_set, texture_index, 0, texture_view, sampler.Handle());
+        views[texture_index] = is_feedback_loop ? surface.CopyImageView() : surface.ImageView();
+        samplers[texture_index] = sampler.Handle();
     }
 
-    if ((pipeline_info.state.blending.rgb_blend_emulation ||
+    const bool bind_blend_color =
+        (pipeline_info.state.blending.rgb_blend_emulation ||
          pipeline_info.state.blending.alpha_blend_emulation) &&
-        framebuffer->color_id) {
-        const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID);
+        framebuffer->color_id;
+    if (bind_blend_color) {
         Surface& color_surface = res_cache.GetSurface(framebuffer->color_id);
-        update_queue.AddImageSampler(texture_set, 3, 0, color_surface.CopyImageView(),
-                                     null_sampler.Handle());
+        views[3] = color_surface.CopyImageView();
+        samplers[3] = null_sampler;
     }
+
+    if (texture0_cube) {
+        ++texture_descriptor_cache_misses;
+        InvalidateTextureDescriptorCache();
+        FlushTextureDescriptorCache();
+        const auto texture_set = pipeline_cache.Acquire(DescriptorHeapType::Texture);
+        if (texture0_shadow_cube) {
+            BindShadowCube(pica_textures[0], texture_set);
+        } else {
+            BindTextureCube(pica_textures[0], texture_set);
+        }
+        for (u32 texture_index = 1; texture_index < pica_textures.size(); ++texture_index) {
+            update_queue.AddImageSampler(texture_set, texture_index, 0, views[texture_index],
+                                         samplers[texture_index]);
+        }
+        if (bind_blend_color) {
+            update_queue.AddImageSampler(texture_set, 3, 0, views[3], samplers[3]);
+        }
+        return;
+    }
+
+    RefreshDescriptorCacheGeneration();
+    FlushTextureDescriptorCache();
+
+    const TextureDescriptorKey key{views, samplers};
+    const std::size_t cache_index =
+        TextureDescriptorKeyHash(key) % TextureDescriptorCacheSize;
+    DescriptorCacheEntry<TextureDescriptorKey>& entry = texture_descriptor_cache[cache_index];
+    if (entry.valid && entry.key == key) {
+        ++texture_descriptor_cache_hits;
+        pipeline_cache.BindCachedDescriptorSet(DescriptorHeapType::Texture, entry.set);
+        return;
+    }
+    ++texture_descriptor_cache_misses;
+    if (entry.valid) {
+        pipeline_cache.UnpinDescriptorSet(DescriptorHeapType::Texture, entry.set);
+        entry = {};
+    }
+
+    const auto texture_set = pipeline_cache.AcquirePinned(DescriptorHeapType::Texture);
+    for (u32 texture_index = 0; texture_index < pica_textures.size(); ++texture_index) {
+        update_queue.AddImageSampler(texture_set, texture_index, 0, views[texture_index],
+                                     samplers[texture_index]);
+    }
+    if (bind_blend_color) {
+        update_queue.AddImageSampler(texture_set, 3, 0, views[3], samplers[3]);
+    }
+    entry.key = key;
+    entry.set = texture_set;
+    entry.valid = true;
 }
 
 void RasterizerVulkan::SyncUtilityTextures(const Framebuffer* framebuffer) {
@@ -764,26 +1098,48 @@ void RasterizerVulkan::SyncUtilityTextures(const Framebuffer* framebuffer) {
         shadow_reading &= shadow_texture.enabled;
     }
 
-    const auto utility_set = pipeline_cache.Acquire(DescriptorHeapType::Utility);
+    RefreshDescriptorCacheGeneration();
+    FlushUtilityDescriptorCache();
 
     // Reading and writing are mutually exclusive
     assert(!(shadow_writing && shadow_reading));
 
+    vk::ImageView storage_view{};
     if (shadow_writing) {
-        update_queue.AddStorageImage(utility_set, 0, framebuffer->ImageView(SurfaceType::Color));
+        storage_view = framebuffer->ImageView(SurfaceType::Color);
     } else if (shadow_reading) {
         const u32 shadow_texture_unit = regs.lighting.config0.shadow_selector.Value();
         const auto shadow_texture = regs.texturing.GetTextures()[shadow_texture_unit];
         Surface& shadow_surface = res_cache.GetTextureSurface(shadow_texture);
-        update_queue.AddStorageImage(utility_set, 0, shadow_surface.StorageView());
-    } else {
-        if (instance.IsNullDescriptorSupported()) {
-            update_queue.AddStorageImage(utility_set, 0, vk::ImageView{});
-        } else {
-            Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
-            update_queue.AddStorageImage(utility_set, 0, null_surface.StorageView());
-        }
+        storage_view = shadow_surface.StorageView();
+    } else if (!instance.IsNullDescriptorSupported()) {
+        Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
+        storage_view = null_surface.StorageView();
     }
+
+    RefreshDescriptorCacheGeneration();
+    FlushUtilityDescriptorCache();
+
+    const UtilityDescriptorKey key{storage_view};
+    const std::size_t cache_index =
+        UtilityDescriptorKeyHash(key) % UtilityDescriptorCacheSize;
+    DescriptorCacheEntry<UtilityDescriptorKey>& entry = utility_descriptor_cache[cache_index];
+    if (entry.valid && entry.key == key) {
+        ++utility_descriptor_cache_hits;
+        pipeline_cache.BindCachedDescriptorSet(DescriptorHeapType::Utility, entry.set);
+        return;
+    }
+    ++utility_descriptor_cache_misses;
+    if (entry.valid) {
+        pipeline_cache.UnpinDescriptorSet(DescriptorHeapType::Utility, entry.set);
+        entry = {};
+    }
+
+    const auto utility_set = pipeline_cache.AcquirePinned(DescriptorHeapType::Utility);
+    update_queue.AddStorageImage(utility_set, 0, storage_view);
+    entry.key = key;
+    entry.set = utility_set;
+    entry.valid = true;
 }
 
 void RasterizerVulkan::BindShadowCube(const Pica::TexturingRegs::FullTextureConfig& texture,
@@ -830,6 +1186,7 @@ void RasterizerVulkan::BindTextureCube(const Pica::TexturingRegs::FullTextureCon
 }
 
 void RasterizerVulkan::FlushAll() {
+    InvalidateDescriptorCaches();
     res_cache.FlushAll();
 }
 
@@ -838,15 +1195,18 @@ void RasterizerVulkan::FlushRegion(PAddr addr, u32 size) {
 }
 
 void RasterizerVulkan::InvalidateRegion(PAddr addr, u32 size) {
+    InvalidateDescriptorCaches();
     res_cache.InvalidateRegion(addr, size);
 }
 
 void RasterizerVulkan::FlushAndInvalidateRegion(PAddr addr, u32 size) {
+    InvalidateDescriptorCaches();
     res_cache.FlushRegion(addr, size);
     res_cache.InvalidateRegion(addr, size);
 }
 
 void RasterizerVulkan::ClearAll(bool flush) {
+    InvalidateDescriptorCaches();
     res_cache.ClearAll(flush);
 }
 
@@ -881,14 +1241,43 @@ VideoCore::SurfaceDebugResult RasterizerVulkan::SaveSurfaceToPackForDebug(
 #endif
 
 bool RasterizerVulkan::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) {
-    return res_cache.AccelerateDisplayTransfer(config);
+    InvalidateDescriptorCaches();
+    NoteDtScreenBuffers();
+    const PAddr out_addr = config.GetPhysicalOutputAddress();
+    const PAddr out_size =
+        static_cast<PAddr>(config.output_width.Value()) * config.output_height.Value() *
+        Pica::BytesPerPixel(config.output_format);
+    if (DtScreenBufferOverlaps(out_addr, out_size, 0)) {
+        ++dt_dest_top;
+    } else if (DtScreenBufferOverlaps(out_addr, out_size, 1)) {
+        ++dt_dest_bottom;
+    } else {
+        ++dt_dest_other;
+    }
+    const PAddr in_addr = config.GetPhysicalInputAddress();
+    const PAddr in_size =
+        static_cast<PAddr>(config.input_width.Value()) * config.input_height.Value() *
+        Pica::BytesPerPixel(config.input_format);
+    if (DtScreenBufferOverlaps(in_addr, in_size, 0)) {
+        ++dt_src_top;
+    } else if (DtScreenBufferOverlaps(in_addr, in_size, 1)) {
+        ++dt_src_bottom;
+    } else {
+        ++dt_src_other;
+    }
+    const auto previous_stage = scheduler.SetGpuTimestampStage(Core::GpuStage::DisplayTransfer);
+    const bool result = res_cache.AccelerateDisplayTransfer(config);
+    scheduler.SetGpuTimestampStage(previous_stage);
+    return result;
 }
 
 bool RasterizerVulkan::AccelerateTextureCopy(const Pica::DisplayTransferConfig& config) {
+    InvalidateDescriptorCaches();
     return res_cache.AccelerateTextureCopy(config);
 }
 
 bool RasterizerVulkan::AccelerateFill(const Pica::MemoryFillConfig& config) {
+    InvalidateDescriptorCaches();
     return res_cache.AccelerateFill(config);
 }
 
@@ -899,6 +1288,8 @@ bool RasterizerVulkan::AccelerateDisplay(const Pica::FramebufferConfig& config,
         return false;
     }
 
+    InvalidateDescriptorCaches();
+
     VideoCore::SurfaceParams src_params;
     src_params.addr = framebuffer_addr;
     src_params.width = std::min(config.width.Value(), pixel_stride);
@@ -907,6 +1298,44 @@ bool RasterizerVulkan::AccelerateDisplay(const Pica::FramebufferConfig& config,
     src_params.is_tiled = false;
     src_params.pixel_format = VideoCore::PixelFormatFromGPUPixelFormat(config.color_format);
     src_params.UpdateParams();
+
+    RasterizerCache::DeferredDisplayView deferred{};
+    const bool deferred_hit = res_cache.TryGetDeferredDisplay(framebuffer_addr, src_params.size, deferred);
+    if (!deferred_hit && deferred_present_logs < 8) {
+        ++deferred_present_logs;
+        LOG_INFO(Render_Vulkan,
+                 "Deferred present params: addr={:#x}+{} w={} h={} stride={} fmt={} "
+                 "fb_w={} fb_h={} fb_stride={} fb_fmt={} active_fb={}",
+                 framebuffer_addr, src_params.size, src_params.width, src_params.height,
+                 src_params.stride, static_cast<u32>(src_params.pixel_format),
+                 config.width.Value(), config.height.Value(), config.stride,
+                 static_cast<u32>(config.color_format.Value()), config.active_fb);
+    }
+    if (deferred_hit) {
+        Surface& src_surface = res_cache.GetSurface(deferred.surface_id);
+        const u32 scaled_width = src_surface.GetScaledWidth();
+        const u32 scaled_height = src_surface.GetScaledHeight();
+        const auto src_rect = deferred.src_rect;
+        screen_info.texcoords = Common::Rectangle<f32>(
+            (float)src_rect.bottom / (float)scaled_height,
+            (float)src_rect.left / (float)scaled_width,
+            (float)src_rect.top / (float)scaled_height,
+            (float)src_rect.right / (float)scaled_width);
+        screen_info.image_view = src_surface.ImageView();
+        screen_info.source_image = src_surface.Image();
+        screen_info.source_format = src_surface.GetFormat();
+        screen_info.source_width = scaled_width;
+        screen_info.source_height = scaled_height;
+        res_cache.MarkDebugUsage(deferred.surface_id, VideoCore::SurfaceUsageBits::Display);
+        display_alias_sources.push_back(DisplayAliasSource{
+            .image = src_surface.Image(),
+            .aspect = src_surface.Aspect(),
+            .access = src_surface.AccessFlags(),
+            .stages = src_surface.PipelineStageFlags(),
+            .deferred_id = deferred.id,
+        });
+        return true;
+    }
 
     const auto [src_surface_id, src_rect] =
         res_cache.GetSurfaceSubRect(src_params, VideoCore::ScaleMatch::Ignore, true);
@@ -931,6 +1360,50 @@ bool RasterizerVulkan::AccelerateDisplay(const Pica::FramebufferConfig& config,
     screen_info.source_height = scaled_height;
 
     return true;
+}
+
+void RasterizerVulkan::FinishDisplayAliases() {
+    if (display_alias_sources.empty()) {
+        return;
+    }
+    std::vector<DisplayAliasSource> sources = std::move(display_alias_sources);
+    display_alias_sources.clear();
+    for (const DisplayAliasSource& source : sources) {
+        res_cache.MarkDeferredDisplay(source.deferred_id, true);
+    }
+    scheduler.Record([sources](vk::CommandBuffer cmdbuf) {
+        std::array<vk::ImageMemoryBarrier, 16> barriers{};
+        u32 count = 0;
+        vk::PipelineStageFlags dst_stages{};
+        for (const DisplayAliasSource& source : sources) {
+            if (count >= barriers.size()) {
+                break;
+            }
+            dst_stages |= source.stages;
+            barriers[count++] = vk::ImageMemoryBarrier{
+                .srcAccessMask = vk::AccessFlagBits::eShaderRead,
+                .dstAccessMask = source.access,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = source.image,
+                .subresourceRange{
+                    .aspectMask = source.aspect,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            };
+        }
+        if (count == 0) {
+            return;
+        }
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader, dst_stages,
+                               vk::DependencyFlagBits::eByRegion, {}, {},
+                               std::span{barriers.data(), count});
+    });
 }
 
 void RasterizerVulkan::MakeSoftwareVertexLayout() {
@@ -1126,6 +1599,7 @@ bool RasterizerVulkan::DiskResourcesLoadCrashed(u64 title_id) {
 }
 
 void RasterizerVulkan::SwitchDiskResources(u64 title_id) {
+    InvalidateDescriptorCaches();
     std::atomic_bool stop_loading = false;
 
     if (switch_disk_resources_callback) {

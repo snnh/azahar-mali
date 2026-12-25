@@ -6,12 +6,16 @@
 
 #include <array>
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <utility>
@@ -482,13 +486,19 @@ public:
 
     bool HasTitle(u64 title_id) const;
 
-    const FileSys::Ticket* GetTicket(u64 title_id) const;
+    std::optional<FileSys::Ticket> GetTicket(u64 title_id) const;
 
-    const FileSys::TitleMetadata* GetTitleMetadata(u64 title_id) const;
+    std::optional<FileSys::TitleMetadata> GetTitleMetadata(u64 title_id) const;
 
     std::unique_ptr<FileUtil::IOFileBase> OpenContentFile(u64 title_id, u64 content_index) const;
 
-    std::vector<CciContainer> cci_containers;
+    std::vector<u64> GetTitleIds() const;
+
+private:
+    mutable std::shared_mutex mutex;
+    std::map<std::string, bool> registered_cci_files;
+    // std::deque keeps element addresses stable for the lifetime of the handler.
+    std::deque<CciContainer> cci_containers;
 };
 
 CciHandler* getGlobalCciHandler();

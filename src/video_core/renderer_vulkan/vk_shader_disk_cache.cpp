@@ -56,6 +56,15 @@ static VideoCore::DiskResourceLoadCallback MakeThrottledCallback(
     };
 }
 
+ShaderDiskCache::~ShaderDiskCache() {
+    if (fs_cache.IsAppending() || !fs_stats.missing_ids.empty()) {
+        LOG_INFO(Render_Vulkan,
+                 "Runtime FS summary: title={:016X} compiled={} compiled_missing={} missing_fs={}",
+                 title_id, fs_stats.compiled.load(), fs_stats.compiled_missing.load(),
+                 fs_stats.missing_ids.size());
+    }
+}
+
 void ShaderDiskCache::Init(const std::atomic_bool& stop_loading,
                            const VideoCore::DiskResourceLoadCallback& callback) {
 
@@ -148,9 +157,9 @@ ShaderDiskCache::UseProgrammableVertexShader(const Pica::RegsInternal& regs,
 }
 
 std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
-    const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user) {
+    const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user, bool host_scissor) {
 
-    FSConfig fs_config{regs, false, parent.accurate_color_truncation};
+    FSConfig fs_config{regs, false, parent.accurate_color_truncation, host_scissor};
     const auto [it_regs, new_regs] = reg_hash_to_fs.try_emplace(fs_config.Hash());
     if (!new_regs) {
         return it_regs->second;
@@ -176,6 +185,9 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
                     GLSL::GenerateFragmentShader(fs_config, user, parent.profile);
                 spirv = CompileGLSL(code, vk::ShaderStageFlagBits::eFragment);
                 shader.module = CompileSPV(spirv, parent.instance.GetDevice());
+            }
+            if (shader.module) {
+                fs_stats.RecordCompile(fs_config_hash);
             }
             shader.MarkDone();
 
@@ -204,7 +216,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
         // so that the shader cache is transferable. There is no need to cache
         // or build the SPIRV.
 
-        if (known_geometry_shaders.emplace(gs_config_hash).second) {
+        if (gs_cache.IsAppending() && known_geometry_shaders.insert(gs_config_hash).second) {
             GSConfigEntry entry{
                 .version = GSConfigEntry::EXPECTED_VERSION,
                 .gs_config = gs_config,
@@ -245,8 +257,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
 
 GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
 
-    u64 hash = info.Hash();
-    u64 optimized_hash = info.state.OptimizedHash(parent.instance, parent.vertex_program_id);
+    const u64 optimized_hash = info.state.OptimizedHash(parent.instance, parent.vertex_program_id);
 
     auto [it, new_pipeline] = graphics_pipelines.try_emplace(optimized_hash);
     if (new_pipeline) {
@@ -264,7 +275,13 @@ GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
             &parent.driver_pipeline_cache_mutex);
     }
 
-    if (known_graphic_pipelines.emplace(hash).second) {
+    // Only the transferable disk cache needs the full state hash. Distinct full states
+    // can share a device pipeline, so still check on in-memory hits when appending.
+    if (!pl_cache.IsAppending()) {
+        return it.value().get();
+    }
+    const u64 hash = info.Hash();
+    if (known_graphic_pipelines.insert(hash).second) {
         LOG_NEW_OBJECT(Render_Vulkan, "New Pipeline {:016X}", hash);
 
         PLConfigEntry entry{
@@ -389,7 +406,7 @@ size_t ShaderDiskCache::CacheFile::GetTotalEntries() {
 
 void ShaderDiskCache::CacheFile::Append(CacheEntryType type, u64 id, std::span<const u8> data,
                                         bool compress) {
-    if (curr_mode != CacheOpMode::APPEND) {
+    if (!IsAppending()) {
         return;
     }
 
@@ -1348,6 +1365,8 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
     auto cleanup_on_error = [&]() {
         graphics_pipelines.clear();
         loaded_cached_pipelines.clear();
+        fs_stats.missing_ids.clear();
+        fs_stats.skipped_pipelines = 0;
     };
 
     LOG_INFO(Render_Vulkan, "Loading PL disk shader cache for title {:016X}", title_id);
@@ -1383,8 +1402,7 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
     size_t current_callback_index = 0;
     size_t tot_callback_index = tot_entries - 1;
 
-    // There is only one entry type in the pipeline info cache,
-    // no need to keep track of anything.
+    const auto start = std::chrono::steady_clock::now();
     for (int i = 1; i < tot_entries; i++) {
         if (stop_loading) {
             cleanup_on_error();
@@ -1413,10 +1431,17 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
                          tot_callback_index, "Pipeline");
             }
 
+            // Keep even skipped entries known: a later FS append can make them usable again.
             known_graphic_pipelines.emplace(curr.Id());
 
-            // Fetch all the shaders used in the pipeline,
-            // if any is missing we cannot build it.
+            // Reject stale references before resolving the VS or hashing device state.
+            const u64 fs_id = entry->pl_info.shader_ids[ProgramType::FS];
+            const auto it_fs = fragment_shaders.find(fs_id);
+            if (it_fs == fragment_shaders.end()) {
+                fs_stats.RecordMissing(fs_id);
+                continue;
+            }
+
             std::array<Shader*, MAX_SHADER_STAGES> shaders;
             u64 vertex_program_id = 0;
 
@@ -1447,12 +1472,6 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
                 continue;
             }
 
-            auto it_fs = fragment_shaders.find(entry->pl_info.shader_ids[ProgramType::FS]);
-            if (it_fs == fragment_shaders.end()) {
-                LOG_ERROR(Render_Vulkan, "Missing fragment shader {:016X} for pipeline {:016X}",
-                          entry->pl_info.shader_ids[ProgramType::FS], curr.Id());
-                continue;
-            }
             shaders[ProgramType::FS] = &it_fs->second;
 
             if (parent.instance.UseGeometryShaders() &&
@@ -1493,6 +1512,14 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
         }
     }
 
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    LOG_INFO(Render_Vulkan,
+             "PL cache scan: title={:016X} entries={} pipelines={} loaded_fs={} "
+             "skipped_missing_fs={} missing_fs={} scan_ms={:.3f}",
+             title_id, tot_callback_index, graphics_pipelines.size(), fragment_shaders.size(),
+             fs_stats.skipped_pipelines, fs_stats.missing_ids.size(),
+             std::chrono::duration<double, std::milli>(elapsed).count());
+
     // Switch to append mode to receive new entries.
     return pl_cache.SwitchMode(CacheFile::CacheOpMode::APPEND);
 }
@@ -1501,6 +1528,10 @@ void ShaderDiskCache::AppendVSConfigProgram(CacheFile& file,
                                             const Pica::Shader::Generator::PicaVSConfig& config,
                                             const Pica::ShaderSetup& setup, u64 config_id,
                                             u64 spirv_id) {
+
+    if (!file.IsAppending()) {
+        return;
+    }
 
     VSConfigEntry entry;
     entry.version = VSConfigEntry::EXPECTED_VERSION;

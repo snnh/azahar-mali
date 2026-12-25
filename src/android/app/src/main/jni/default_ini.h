@@ -161,6 +161,10 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # 0: Use full precision arithmetic throughout 1: (default) Use reduced, but faster, precision
 )") DECLARE_KEY(shaders_fast_precision) BOOST_HANA_STRING(R"(
 
+# Allow hardware variable-rate shading (2x2) on high internal resolutions for capable Mali GPUs.
+# 0: Off, 1 (default): On (only active at 4x native and above)
+)") DECLARE_KEY(fragment_shading_rate) BOOST_HANA_STRING(R"(
+
 # Whether to use the Just-In-Time (JIT) compiler for shader emulation
 # 0: Interpreter (slow), 1 (default): JIT (fast)
 )") DECLARE_KEY(use_shader_jit) BOOST_HANA_STRING(R"(
@@ -187,10 +191,14 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # 0: Off, 1 (default. On)
 )") DECLARE_KEY(use_disk_shader_cache) BOOST_HANA_STRING(R"(
 
-# Resolution scale factor
+# Top screen resolution scale factor
 # 0: Auto (scales resolution to window size), 1: Native 3DS screen resolution, Otherwise a scale
 # factor for the 3DS resolution
 )") DECLARE_KEY(resolution_factor) BOOST_HANA_STRING(R"(
+
+# Bottom screen resolution scale factor
+# 0: Auto (adaptive 3x-5x based on the top screen), 1-18: fixed factor for the bottom screen
+)") DECLARE_KEY(bottom_resolution_factor) BOOST_HANA_STRING(R"(
 
 # Antialiasing mode
 # 0 (default): None, 1: MSAAx2, 2: MSAAx4, 3: MSAAx8, 4: MSAAx16

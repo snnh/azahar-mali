@@ -1,0 +1,118 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index bbdf925..f37d4e1 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -158,6 +158,7 @@ static void* EmitExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, const
+ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+         : AddressSpace(conf.code_cache_size)
+         , conf(conf) {
++    a32_callbacks = conf.callbacks;
+     EmitPrelude();
+ }
+ 
+@@ -176,7 +177,11 @@ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+         Optimization::DeadCodeElimination(ir_block);
+     }
+     Optimization::IdentityRemovalPass(ir_block);
++#ifndef NDEBUG
++    // Debug-only internal IR consistency check (types and uses counts); it does not
++    // modify the block or affect generated code, so release builds skip it.
+     Optimization::VerificationPass(ir_block);
++#endif
+ 
+     return ir_block;
+ }
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 2c7ae77..ee3e296 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -3,10 +3,13 @@
+  * SPDX-License-Identifier: 0BSD
+  */
+ 
++#include <chrono>
+ #include <cstdio>
+ 
+ #include <mcl/bit_cast.hpp>
+ 
++#include "dynarmic/interface/A32/config.h"
++
+ #include "dynarmic/backend/arm64/a64_address_space.h"
+ #include "dynarmic/backend/arm64/a64_jitstate.h"
+ #include "dynarmic/backend/arm64/abi.h"
+@@ -65,6 +68,18 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+         return block_entry;
+     }
+ 
++    if (a32_callbacks != nullptr && a32_callbacks->IsBlockTimingEnabled()) {
++        // Opt-in compilation timing: measure GenerateIR + Emit using the host steady clock.
++        const auto begin = std::chrono::steady_clock::now();
++        IR::Block ir_block = GenerateIR(descriptor);
++        const EmittedBlockInfo block_info = Emit(std::move(ir_block));
++        const auto end = std::chrono::steady_clock::now();
++        const auto elapsed_ns =
++            std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count();
++        a32_callbacks->OnBlockCompiled(elapsed_ns > 0 ? static_cast<std::uint64_t>(elapsed_ns) : 0);
++        return block_info.entry_point;
++    }
++
+     IR::Block ir_block = GenerateIR(descriptor);
+     const EmittedBlockInfo block_info = Emit(std::move(ir_block));
+     return block_info.entry_point;
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 835566b..8bd9a14 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -20,6 +20,10 @@
+ #include "dynarmic/ir/basic_block.h"
+ #include "dynarmic/ir/location_descriptor.h"
+ 
++namespace Dynarmic::A32 {
++struct UserCallbacks;
++}  // namespace Dynarmic::A32
++
+ namespace Dynarmic::Backend::Arm64 {
+ 
+ class AddressSpace {
+@@ -83,6 +87,10 @@ protected:
+     ExceptionHandler exception_handler;
+     FastmemManager fastmem_manager;
+ 
++    // Optional A32 user callbacks used for opt-in block compilation timing.
++    // Null for the A64 backend (and until the A32 backend sets it in its constructor).
++    A32::UserCallbacks* a32_callbacks = nullptr;
++
+     struct PreludeInfo {
+         std::ptrdiff_t end_of_prelude;
+ 
+diff --git a/src/dynarmic/interface/A32/config.h b/src/dynarmic/interface/A32/config.h
+index 360df06..82c5ecb 100644
+--- a/src/dynarmic/interface/A32/config.h
++++ b/src/dynarmic/interface/A32/config.h
+@@ -15,6 +15,11 @@
+ #include "dynarmic/interface/A32/arch_version.h"
+ #include "dynarmic/interface/optimization_flags.h"
+ 
++/// Feature macro: defined when the A32 backend exposes block compilation timing hooks
++/// (UserCallbacks::IsBlockTimingEnabled / UserCallbacks::OnBlockCompiled). Consumers can
++/// test this macro to stay source-compatible with unpatched versions of dynarmic.
++#define DYNARMIC_A32_BLOCK_TIMING 1
++
+ namespace Dynarmic {
+ class ExclusiveMonitor;
+ }  // namespace Dynarmic
+@@ -117,6 +122,14 @@ struct UserCallbacks : public TranslateCallbacks {
+     virtual std::uint64_t GetTicksRemaining() = 0;
+     // How many ticks should this instruction take to execute?
+     std::uint64_t GetTicksForCode(bool /*is_thumb*/, VAddr /*vaddr*/, std::uint32_t /*instruction*/) override { return 1; }
++
++    // Block compilation timing (opt-in, disabled by default).
++    // When this returns true, the A32 backend measures the host wall-clock duration of each
++    // block compilation (IR generation + host emission) on cache misses only.
++    virtual bool IsBlockTimingEnabled() const noexcept { return false; }
++    // Called once per compiled block with the elapsed duration in nanoseconds.
++    // Only invoked when IsBlockTimingEnabled() returned true for that compilation.
++    virtual void OnBlockCompiled(std::uint64_t /*elapsed_ns*/) noexcept {}
+ };
+ 
+ struct UserConfig {

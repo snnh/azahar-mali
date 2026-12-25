@@ -2,11 +2,13 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <queue>
 #include "common/polyfill_thread.h"
+#include "core/gpu_timings.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 
 VK_DEFINE_HANDLE(VmaAllocation)
@@ -32,6 +34,7 @@ struct Frame {
     vk::Semaphore render_ready;
     vk::Fence present_done;
     vk::CommandBuffer cmdbuf;
+    Core::GpuTimestampToken gpu_copy_token{};
 };
 
 class PresentWindow final {
@@ -96,6 +99,8 @@ private:
     std::mutex queue_mutex;
     std::mutex free_mutex;
     std::jthread present_thread;
+    std::array<std::atomic<u64>, 5> present_timing_ns{};
+    u64 present_timing_frames{};
     bool vsync_enabled{};
     bool blit_supported;
     bool use_present_thread{true};

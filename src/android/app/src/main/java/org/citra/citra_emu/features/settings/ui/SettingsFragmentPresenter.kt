@@ -18,6 +18,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlin.math.roundToInt
 import org.citra.citra_emu.BuildConfig
 import org.citra.citra_emu.CitraApplication
+import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.R
 import org.citra.citra_emu.display.ScreenLayout
 import org.citra.citra_emu.display.StereoMode
@@ -55,6 +56,10 @@ class SettingsFragmentPresenter(
     private val fragmentView: SettingsFragmentView,
     private val editingSettings: CitraSettings
 ) {
+    companion object {
+        private var lastGpuTierProbeResult: IntArray? = null
+    }
+
     private var menuTag: String? = null
     private lateinit var gameId: String
     private lateinit var gameTitle: String
@@ -904,6 +909,69 @@ class SettingsFragmentPresenter(
         }
     }
 
+    private fun gpuTierLabel(tier: Int): String = settingsActivity.getString(
+        when (tier) {
+            0 -> R.string.gpu_tier_legacy
+            1 -> R.string.gpu_tier_modern
+            2 -> R.string.gpu_tier_next
+            else -> R.string.gpu_tier_unknown
+        }
+    )
+
+    private fun gpuTierBuildProfileLabel(tierCap: Int): String = settingsActivity.getString(
+        when (tierCap) {
+            0 -> R.string.gpu_tier_build_legacy
+            1 -> R.string.gpu_tier_build_modern
+            2 -> R.string.gpu_tier_build_next
+            3 -> R.string.gpu_tier_build_universal
+            else -> R.string.gpu_tier_unknown
+        }
+    )
+
+    private fun gpuTierDetectionValue(): String {
+        val result = lastGpuTierProbeResult
+            ?: return settingsActivity.getString(R.string.gpu_tier_not_detected)
+        return gpuTierLabel(result.getOrNull(0) ?: -1)
+    }
+
+    private fun runGpuTierDetection() {
+        val result = NativeLibrary.detectGpuTier()
+        lastGpuTierProbeResult = result
+        val tier = result.getOrNull(0) ?: -1
+        val message = if (tier < 0) {
+            settingsActivity.getString(R.string.gpu_tier_probe_failed)
+        } else {
+            val vrs = settingsActivity.getString(
+                if ((result.getOrNull(1) ?: 0) != 0) {
+                    R.string.gpu_tier_supported
+                } else {
+                    R.string.gpu_tier_not_supported
+                }
+            )
+            val barycentric = settingsActivity.getString(
+                if ((result.getOrNull(2) ?: 0) != 0) {
+                    R.string.gpu_tier_supported
+                } else {
+                    R.string.gpu_tier_not_supported
+                }
+            )
+            val profile = gpuTierBuildProfileLabel(result.getOrNull(3) ?: 3)
+            settingsActivity.getString(
+                R.string.gpu_tier_detection_result_message,
+                gpuTierLabel(tier),
+                vrs,
+                barycentric,
+                profile
+            )
+        }
+        MaterialAlertDialogBuilder(settingsActivity)
+            .setTitle(R.string.gpu_tier_detection_result_title)
+            .setMessage(message)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+        fragmentView.loadSettingsList()
+    }
+
     private fun addGraphicsSettings(sl: ArrayList<SettingsItem>) {
         setSectionTitle(R.string.preferences_graphics)
         val isVulkanSelected = editingSettings.get(IntSetting.GRAPHICS_API) == 2
@@ -959,12 +1027,24 @@ class SettingsFragmentPresenter(
                 SingleChoiceSetting(
                     editingSettings,
                     IntSetting.RESOLUTION_FACTOR,
-                    R.string.internal_resolution,
-                    R.string.internal_resolution_description,
+                    R.string.top_screen_resolution,
+                    R.string.top_screen_resolution_description,
                     R.array.resolutionFactorNames,
                     R.array.resolutionFactorValues,
                     IntSetting.RESOLUTION_FACTOR.key,
                     IntSetting.RESOLUTION_FACTOR.defaultValue
+                )
+            )
+            add(
+                SingleChoiceSetting(
+                    editingSettings,
+                    IntSetting.BOTTOM_RESOLUTION_FACTOR,
+                    R.string.bottom_screen_resolution,
+                    R.string.bottom_screen_resolution_description,
+                    R.array.bottomResolutionFactorNames,
+                    R.array.resolutionFactorValues,
+                    IntSetting.BOTTOM_RESOLUTION_FACTOR.key,
+                    IntSetting.BOTTOM_RESOLUTION_FACTOR.defaultValue
                 )
             )
             add(
@@ -1005,6 +1085,25 @@ class SettingsFragmentPresenter(
                     R.string.shaders_fast_precision_description,
                     BooleanSetting.SHADERS_FAST_PRECISION.key,
                     BooleanSetting.SHADERS_FAST_PRECISION.defaultValue
+                )
+            )
+            add(
+                SwitchSetting(
+                    editingSettings,
+                    BooleanSetting.FRAGMENT_SHADING_RATE,
+                    R.string.fragment_shading_rate,
+                    R.string.fragment_shading_rate_description,
+                    BooleanSetting.FRAGMENT_SHADING_RATE.key,
+                    BooleanSetting.FRAGMENT_SHADING_RATE.defaultValue
+                )
+            )
+            add(
+                RunnableSetting(
+                    titleId = R.string.gpu_tier_check,
+                    descriptionId = R.string.gpu_tier_check_description,
+                    isRuntimeRunnable = false,
+                    runnable = { runGpuTierDetection() },
+                    value = { gpuTierDetectionValue() }
                 )
             )
             add(

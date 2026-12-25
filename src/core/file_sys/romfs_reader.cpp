@@ -49,13 +49,13 @@ std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length, 
         std::size_t copy_amount = 0;
         {
             std::unique_lock cache_lock(cache_mutex);
-            if (CachePage* entry = cache.try_get(page)) {
+            if (CacheEntry* entry = cache.try_get(page); entry && *entry) {
                 hit = true;
                 copy_amount =
-                    (entry->valid_size > in_page_offset)
-                        ? std::min(in_page_offset + seg_len, entry->valid_size) - in_page_offset
+                    ((*entry)->valid_size > in_page_offset)
+                        ? std::min(in_page_offset + seg_len, (*entry)->valid_size) - in_page_offset
                         : 0;
-                std::memcpy(buffer + read_progress, entry->data.data() + in_page_offset,
+                std::memcpy(buffer + read_progress, (*entry)->data.data() + in_page_offset,
                             copy_amount);
             }
         }
@@ -88,7 +88,10 @@ std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length, 
             std::unique_lock cache_lock(cache_mutex);
             auto [already_present, slot] = cache.request(page);
             if (!already_present) {
-                slot = fetched;
+                if (!slot) {
+                    slot = std::make_unique<CachePage>();
+                }
+                *slot = fetched;
             }
         }
     }

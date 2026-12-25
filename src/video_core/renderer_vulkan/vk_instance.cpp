@@ -2,8 +2,11 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
 #include <span>
+#include <string_view>
 #include <vector>
+
 #include <fmt/ranges.h>
 
 #include "common/assert.h"
@@ -129,7 +132,112 @@ std::string GetReadableVersion(u32 version) {
                        VK_VERSION_PATCH(version));
 }
 
+constexpr int GetGpuTierCap() {
+#if defined(CITRA_GPU_TIER_CAP)
+    return CITRA_GPU_TIER_CAP;
+#else
+    return 3;
+#endif
+}
+
 } // Anonymous namespace
+
+GpuTierProbeResult ProbeGpuTier(const Common::DynamicLibrary* library) {
+    GpuTierProbeResult result{};
+    result.tier_cap = GetGpuTierCap();
+
+    // CreateInstance initializes Vulkan-Hpp's process-wide default dispatcher. Restore the
+    // dispatcher after probing so a paused emulation using a custom Android driver keeps its
+    // original function pointers when it resumes.
+    struct DispatcherRestorer {
+        VULKAN_HPP_DEFAULT_DISPATCHER_TYPE saved = VULKAN_HPP_DEFAULT_DISPATCHER;
+        ~DispatcherRestorer() {
+            VULKAN_HPP_DEFAULT_DISPATCHER = saved;
+        }
+    };
+    const DispatcherRestorer dispatcher_restorer;
+
+    try {
+        auto owned_library = library ? nullptr : OpenLibrary();
+        auto instance = CreateInstance(library ? *library : *owned_library,
+                                       Frontend::WindowSystemType::Headless, false, false);
+        const auto devices = instance->enumeratePhysicalDevices();
+        if (devices.empty()) {
+            LOG_WARNING(Render_Vulkan, "GPU capability probe: no Vulkan physical devices");
+            return result;
+        }
+
+        const vk::PhysicalDevice physical = devices.front();
+        const auto extensions = physical.enumerateDeviceExtensionProperties();
+        const auto has_extension = [&](const char* name) {
+            return std::any_of(extensions.begin(), extensions.end(), [name](const auto& ext) {
+                return std::string_view(ext.extensionName.data()) == name;
+            });
+        };
+
+        const bool has_fragment_shading_rate_ext =
+            result.tier_cap >= 1 &&
+            has_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+        bool pipeline_shading_rate = false;
+        bool supports_2x2 = false;
+        if (has_fragment_shading_rate_ext) {
+            const auto features = physical.getFeatures2<
+                vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
+            pipeline_shading_rate =
+                features.get<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>()
+                    .pipelineFragmentShadingRate;
+            if (pipeline_shading_rate) {
+                try {
+                    for (const auto& rate : physical.getFragmentShadingRatesKHR()) {
+                        if (rate.fragmentSize.width == 2 && rate.fragmentSize.height == 2 &&
+                            (rate.sampleCounts & vk::SampleCountFlagBits::e1)) {
+                            supports_2x2 = true;
+                            break;
+                        }
+                    }
+                } catch (const vk::SystemError& err) {
+                    LOG_WARNING(Render_Vulkan,
+                                "GPU capability probe: unable to query fragment shading rates: {}",
+                                err.what());
+                }
+            }
+        }
+        result.fragment_shading_rate = pipeline_shading_rate && supports_2x2;
+
+        const bool has_barycentric_ext =
+            has_extension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+        if (has_barycentric_ext) {
+            const auto features = physical.getFeatures2<
+                vk::PhysicalDeviceFeatures2,
+                vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
+            result.fragment_shader_barycentric =
+                features.get<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>()
+                    .fragmentShaderBarycentric;
+        }
+
+        GpuTier tier = result.fragment_shading_rate
+                           ? (result.fragment_shader_barycentric ? GpuTier::Next
+                                                                  : GpuTier::Modern)
+                           : GpuTier::Legacy;
+        if (result.tier_cap < 3 && static_cast<int>(tier) > result.tier_cap) {
+            tier = static_cast<GpuTier>(result.tier_cap);
+        }
+        result.tier = static_cast<int>(tier);
+
+        LOG_INFO(Render_Vulkan,
+                 "GPU capability probe: tier={} tier_cap={} fragment_shading_rate={} "
+                 "fragment_shader_barycentric={}",
+                 tier == GpuTier::Next       ? "next"
+                 : tier == GpuTier::Modern ? "modern"
+                                           : "legacy",
+                 result.tier_cap, result.fragment_shading_rate,
+                 result.fragment_shader_barycentric);
+    } catch (const std::exception& err) {
+        LOG_WARNING(Render_Vulkan, "GPU capability probe failed: {}", err.what());
+    }
+
+    return result;
+}
 
 Instance::Instance(bool enable_validation, bool dump_command_buffers)
     : library{OpenLibrary()},
@@ -164,6 +272,7 @@ Instance::Instance(Frontend::EmuWindow& window, u32 physical_device_index)
     CollectToolingInfo();
     CreateCustomFormatTable();
     CreateAttribTable();
+    LogMaliCapabilities();
 }
 
 Instance::~Instance() {
@@ -415,6 +524,7 @@ bool Instance::CreateDevice() {
 
     driver_id = driver.driverID;
     vendor_name = driver.driverName.data();
+    driver_info = driver.driverInfo.data();
 
     features = feature_chain.get().features;
     if (available_extensions.empty()) {
@@ -493,6 +603,26 @@ bool Instance::CreateDevice() {
         add_extension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME, is_moltenvk,
                       "the PerVertexKHR attribute is not supported by MoltenVK");
     const bool has_shader_float16 = add_extension(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+    const bool has_load_store_op_none_ext =
+        std::any_of(available_extensions.begin(), available_extensions.end(),
+                    [](const std::string& name) {
+                        return name == VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME;
+                    });
+    load_store_op_none =
+        has_load_store_op_none_ext
+            ? add_extension(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME)
+            : add_extension(VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+    const bool has_image_compression_control_ext =
+        std::any_of(available_extensions.begin(), available_extensions.end(),
+                    [](const std::string& name) {
+                        return name == VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME;
+                    });
+    image_compression_control =
+        has_image_compression_control_ext &&
+        add_extension(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME);
+    constexpr int gpu_tier_cap = GetGpuTierCap();
+    const bool has_fragment_shading_rate =
+        gpu_tier_cap >= 1 && add_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
     if (family_properties.empty()) {
@@ -518,11 +648,29 @@ bool Instance::CreateDevice() {
     }
 #endif
 
-    static constexpr std::array<f32, 1> queue_priorities = {1.0f};
+    static constexpr std::array<f32, 2> queue_priorities = {1.0f, 0.8f};
+
+#ifdef HAVE_LIBRETRO
+    constexpr u32 queue_count = 1;
+#else
+    // Use a second queue from the graphics family for presentation when available. On Android
+    // vkQueuePresentKHR can block for a full frame; a separate queue keeps command submission
+    // from waiting behind presentation on the same queue.
+    const u32 queue_count = std::min<u32>(family_properties[queue_family_index].queueCount, 2);
+#endif
+
+    if (queue_family_index < family_properties.size()) {
+        gpu_timestamp_valid_bits = family_properties[queue_family_index].timestampValidBits;
+    }
+    gpu_timestamp_period = properties.limits.timestampPeriod;
+    gpu_timestamp_supported = gpu_timestamp_valid_bits != 0 && gpu_timestamp_period > 0.0f;
+    LOG_INFO(Render_Vulkan,
+             "GPU timestamp support: supported={} valid_bits={} period_ns={:.1f}",
+             gpu_timestamp_supported, gpu_timestamp_valid_bits, gpu_timestamp_period);
 
     const vk::DeviceQueueCreateInfo queue_info = {
         .queueFamilyIndex = queue_family_index,
-        .queueCount = static_cast<u32>(queue_priorities.size()),
+        .queueCount = queue_count,
         .pQueuePriorities = queue_priorities.data(),
     };
 
@@ -557,6 +705,7 @@ bool Instance::CreateDevice() {
         vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT{},
         vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR{},
         vk::PhysicalDeviceShaderFloat16Int8FeaturesKHR{},
+        vk::PhysicalDeviceFragmentShadingRateFeaturesKHR{},
     };
 
 #define PROP_GET(structName, prop, property) property = properties_chain.get<structName>().prop;
@@ -689,6 +838,59 @@ bool Instance::CreateDevice() {
         device_chain.unlink<vk::PhysicalDeviceShaderFloat16Int8FeaturesKHR>();
     }
 
+    bool supports_pipeline_shading_rate = false;
+    if (has_fragment_shading_rate) {
+        vk::PhysicalDeviceFragmentShadingRateFeaturesKHR vrs_features{};
+        vk::PhysicalDeviceFeatures2 vrs_query{};
+        vrs_query.pNext = &vrs_features;
+        physical_device.getFeatures2(&vrs_query);
+        supports_pipeline_shading_rate = vrs_features.pipelineFragmentShadingRate;
+    }
+    if (supports_pipeline_shading_rate) {
+        bool supports_2x2 = false;
+        try {
+            for (const auto& rate : physical_device.getFragmentShadingRatesKHR()) {
+                if (rate.fragmentSize.width == 2 && rate.fragmentSize.height == 2 &&
+                    (rate.sampleCounts & vk::SampleCountFlagBits::e1)) {
+                    supports_2x2 = true;
+                    break;
+                }
+            }
+        } catch (const vk::SystemError& err) {
+            LOG_WARNING(Render_Vulkan, "Unable to query fragment shading rates: {}", err.what());
+        }
+        if (supports_2x2) {
+            device_chain.get<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>()
+                .pipelineFragmentShadingRate = true;
+            fragment_shading_rate_supported = true;
+        } else {
+            device_chain.unlink<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
+        }
+    } else {
+        device_chain.unlink<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
+    }
+
+#ifdef HAVE_LIBRETRO
+    // LibRetro builds: device already created by frontend, just return after feature detection.
+    // The frontend does not enable the fragment shading rate feature, so keep VRS off there.
+    fragment_shading_rate_supported = false;
+#endif
+
+    gpu_tier = fragment_shading_rate_supported
+                   ? (fragment_shader_barycentric ? GpuTier::Next : GpuTier::Modern)
+                   : GpuTier::Legacy;
+    if (gpu_tier_cap < 3 && static_cast<int>(gpu_tier) > gpu_tier_cap) {
+        gpu_tier = static_cast<GpuTier>(gpu_tier_cap);
+    }
+    LOG_INFO(Render_Vulkan,
+             "GPU profile: tier={} tier_cap={} fragment_shading_rate={} "
+             "fragment_shader_barycentric={} load_store_op_none={}",
+             gpu_tier == GpuTier::Next       ? "next"
+             : gpu_tier == GpuTier::Modern ? "modern"
+                                            : "legacy",
+             gpu_tier_cap, fragment_shading_rate_supported, fragment_shader_barycentric,
+             load_store_op_none);
+
 #undef PROP_GET
 #undef FEAT_SET
 
@@ -707,7 +909,6 @@ bool Instance::CreateDevice() {
     }
 
 #ifdef HAVE_LIBRETRO
-    // LibRetro builds: device already created by frontend, just return after feature detection
     return true;
 #else
     try {
@@ -720,7 +921,17 @@ bool Instance::CreateDevice() {
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
 
     graphics_queue = device->getQueue(queue_family_index, 0);
-    present_queue = device->getQueue(queue_family_index, 0);
+    if (queue_count > 1) {
+        present_queue = device->getQueue(queue_family_index, 1);
+        dedicated_present_queue = true;
+        LOG_INFO(Render_Vulkan, "Present queue: dedicated (family {}, queue 1)",
+                 queue_family_index);
+    } else {
+        present_queue = graphics_queue;
+        dedicated_present_queue = false;
+        LOG_INFO(Render_Vulkan, "Present queue: shared (family {} has one queue)",
+                 queue_family_index);
+    }
 
     CreateAllocator();
     return true;
@@ -744,6 +955,81 @@ void Instance::CreateAllocator() {
     const VkResult result = vmaCreateAllocator(&allocator_info, &allocator);
     if (result != VK_SUCCESS) {
         UNREACHABLE_MSG("Failed to initialize VMA with error {}", result);
+    }
+}
+
+void Instance::LogMaliCapabilities() {
+    const auto has_ext = [&](const char* name) {
+        return std::any_of(available_extensions.begin(), available_extensions.end(),
+                           [name](const std::string& ext) {
+                               return std::string_view{ext} == name;
+                           });
+    };
+    const bool has_unified_layouts = has_ext("VK_KHR_unified_image_layouts");
+    const bool has_compression_swapchain =
+        has_ext(VK_EXT_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_EXTENSION_NAME);
+    const bool has_feedback_loop = has_ext(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
+    const bool has_rasterization_order_arm =
+        has_ext(VK_ARM_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME);
+    const bool has_rasterization_order_ext =
+        has_ext(VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME);
+    const bool has_sync2 = has_ext(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+    const bool has_dynamic_rendering = has_ext(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+    const bool has_memory_priority = has_ext(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+    const bool has_memory_budget = has_ext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    const bool has_compression_control = has_ext(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME);
+
+    LOG_INFO(Render_Vulkan,
+             "Mali capabilities: vendor=0x{:04x} device=0x{:04x} device_name={} driver_id={} "
+             "driver_name={} driver_info={} api={}",
+             properties.vendorID, properties.deviceID, properties.deviceName.data(),
+             static_cast<u32>(driver_id), vendor_name, driver_info,
+             GetReadableVersion(properties.apiVersion));
+    LOG_INFO(Render_Vulkan,
+             "Mali extensions: unified_image_layouts={} image_compression_control={} "
+             "image_compression_control_swapchain={} attachment_feedback_loop={} "
+             "rasterization_order_arm={} rasterization_order_ext={} sync2={} dynamic_rendering={} "
+             "memory_priority={} memory_budget={} load_store_op_none={}",
+             has_unified_layouts, has_compression_control, has_compression_swapchain,
+             has_feedback_loop, has_rasterization_order_arm, has_rasterization_order_ext, has_sync2,
+             has_dynamic_rendering, has_memory_priority, has_memory_budget, load_store_op_none);
+
+    if (!image_compression_control) {
+        LOG_INFO(Render_Vulkan,
+                 "Mali image compression: unavailable (VK_EXT_image_compression_control not "
+                 "enabled; AFBC state must be verified externally)");
+        return;
+    }
+
+    constexpr std::array formats = {
+        VideoCore::PixelFormat::RGB565,
+        VideoCore::PixelFormat::RGBA8,
+        VideoCore::PixelFormat::D24S8,
+    };
+    for (const auto format : formats) {
+        const auto& traits = GetTraits(format);
+        const vk::PhysicalDeviceImageFormatInfo2 format_info = {
+            .format = traits.native,
+            .type = vk::ImageType::e2D,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = traits.usage,
+            .flags = {},
+        };
+        try {
+            const auto chain = physical_device.getImageFormatProperties2<
+                vk::ImageFormatProperties2, vk::ImageCompressionPropertiesEXT>(format_info);
+            const auto& compression = chain.get<vk::ImageCompressionPropertiesEXT>();
+            LOG_INFO(Render_Vulkan,
+                     "Mali image compression: format={} usage=0x{:x} flags=0x{:x} "
+                     "fixed_rate=0x{:x} (driver query only; not proof AFBC is active)",
+                     vk::to_string(traits.native), static_cast<u32>(traits.usage),
+                     static_cast<u32>(compression.imageCompressionFlags),
+                     static_cast<u32>(compression.imageCompressionFixedRateFlags));
+        } catch (const vk::SystemError& err) {
+            LOG_WARNING(Render_Vulkan,
+                        "Mali image compression query failed: format={} error={}",
+                        vk::to_string(traits.native), err.what());
+        }
     }
 }
 

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <unordered_map>
 #include <vector>
 #include "common/common_types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -76,6 +77,12 @@ public:
 
     vk::DescriptorSet Commit();
 
+    /// Keeps a cached descriptor set alive until it is unpinned.
+    void Pin(vk::DescriptorSet set);
+
+    /// Allows a previously pinned descriptor set to be recycled after the current GPU tick.
+    void Unpin(vk::DescriptorSet set);
+
 private:
     void AppendDescriptorPool();
 
@@ -86,6 +93,7 @@ private:
     std::vector<vk::DescriptorPoolSize> pool_sizes;
     std::vector<vk::UniqueDescriptorPool> pools;
     std::vector<vk::DescriptorSet> descriptor_sets;
+    std::unordered_map<VkDescriptorSet, std::size_t> descriptor_indices;
 };
 
 } // namespace Vulkan

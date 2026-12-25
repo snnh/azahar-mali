@@ -12,6 +12,7 @@
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_shader_disk_cache.h"
+#include "video_core/renderer_vulkan/vk_worker_budget.h"
 #include "video_core/shader/generator/pica_fs_config.h"
 #include "video_core/shader/generator/profile.h"
 #include "video_core/shader/generator/shader_gen.h"
@@ -55,6 +56,27 @@ public:
         return descriptor_set;
     }
 
+    /// Acquires and pins a descriptor set for caching across draws.
+    vk::DescriptorSet AcquirePinned(DescriptorHeapType type) {
+        const u32 index = static_cast<u32>(type);
+        const auto descriptor_set = descriptor_heaps[index].Commit();
+        descriptor_heaps[index].Pin(descriptor_set);
+        bound_descriptor_sets[index] = descriptor_set;
+        return descriptor_set;
+    }
+
+    /// Binds a previously acquired cached descriptor set and keeps it alive while cached.
+    void BindCachedDescriptorSet(DescriptorHeapType type, vk::DescriptorSet descriptor_set) {
+        const u32 index = static_cast<u32>(type);
+        descriptor_heaps[index].Pin(descriptor_set);
+        bound_descriptor_sets[index] = descriptor_set;
+    }
+
+    /// Releases a cached descriptor set so the heap can recycle it after its GPU work completes.
+    void UnpinDescriptorSet(DescriptorHeapType type, vk::DescriptorSet descriptor_set) {
+        descriptor_heaps[static_cast<u32>(type)].Unpin(descriptor_set);
+    }
+
     /// Sets the dynamic offset for the uniform buffer at binding
     void UpdateRange(u8 binding, u32 offset) {
         offsets[binding] = offset;
@@ -94,7 +116,8 @@ public:
     void UseTrivialGeometryShader();
 
     /// Binds a fragment shader generated from PICA state
-    void UseFragmentShader(const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user);
+    void UseFragmentShader(const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user,
+                           bool host_scissor = false);
 
     /// Queries which channels need min/max blend emulation in the fragment shader
     void QueryBlendEmulation(const Pica::RegsInternal& regs, bool& rgb_emulation,
@@ -173,7 +196,7 @@ private:
     std::mutex driver_pipeline_cache_mutex;
     vk::UniquePipelineCache driver_pipeline_cache;
     vk::UniquePipelineLayout pipeline_layout;
-    std::size_t num_worker_threads;
+    const WorkerBudget worker_budget;
     Common::ThreadWorker pipeline_workers;
     Common::ThreadWorker shader_workers;
     PipelineInfo current_info{};

@@ -32,6 +32,10 @@
       update_document_location, "updateDocumentLocation",                                          \
       "(Ljava/lang/String;Ljava/lang/String;)Z")                                                   \
     V(GetBuildFlavor, std::string, (), get_build_flavor, "getBuildFlavor", "()Ljava/lang/String;") \
+    V(GetBatteryTemperatureC, double, (), get_battery_temperature_c, "getBatteryTemperatureC",   \
+      "()D")                                                                                      \
+    V(GetThermalStatus, int, (), get_thermal_status, "getThermalStatus", "()I")                  \
+    V(GetThermalHeadroom, double, (), get_thermal_headroom, "getThermalHeadroom", "()D")         \
     V(IsPortraitMode, bool, (), is_portrait_mode, "isPortraitMode", "()Z")                         \
     V(IsUsingAngleForOpenGL, bool, (), is_using_angle_for_opengl, "isUsingAngleForOpenGL", "()Z")  \
     V(MoveFile, bool,                                                                              \

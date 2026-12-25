@@ -2,7 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
-#include <algorithm>
+#include <thread>
 #include <boost/container/static_vector.hpp>
 
 #include "common/common_paths.h"
@@ -31,6 +31,25 @@ using Pica::Shader::FSConfig;
 MICROPROFILE_DEFINE(Vulkan_Bind, "Vulkan", "Pipeline Bind", MP_RGB(192, 32, 32));
 
 namespace Vulkan {
+
+namespace {
+
+WorkerBudget ChooseWorkerBudget(const Instance& instance) {
+    const unsigned hardware_threads = std::thread::hardware_concurrency();
+    if (instance.UseArmWorkerPolicy()) {
+        const Common::ArmCpuTopology topology = Common::GetArmCpuTopology();
+        const WorkerBudget budget = GetWorkerBudget(hardware_threads, topology);
+        LOG_INFO(Render_Vulkan,
+                 "Vulkan compiler workers: hardware_threads={} performance={} efficiency={} "
+                 "unknown={} pipelines={} shaders={}",
+                 hardware_threads, topology.performance, topology.efficiency, topology.unknown,
+                 budget.pipelines, budget.shaders);
+        return budget;
+    }
+    return GetWorkerBudget(hardware_threads, {});
+}
+
+} // namespace
 
 u32 AttribBytes(Pica::PipelineRegs::VertexAttributeFormat format, u32 size) {
     switch (format) {
@@ -87,9 +106,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                              RenderManager& renderpass_cache_, DescriptorUpdateQueue& update_queue_)
     : instance{instance_}, scheduler{scheduler_}, renderpass_cache{renderpass_cache_},
       update_queue{update_queue_},
-      num_worker_threads{std::clamp(std::max(std::thread::hardware_concurrency(), 2U) / 2, 1U, 4U)},
-      pipeline_workers{num_worker_threads, "Pipeline workers"},
-      shader_workers{num_worker_threads, "Shader workers"},
+      worker_budget{ChooseWorkerBudget(instance)},
+      pipeline_workers{worker_budget.pipelines, "Pipeline workers"},
+      shader_workers{worker_budget.shaders, "Shader workers"},
       descriptor_heaps{
           DescriptorHeap{instance, scheduler.GetMasterSemaphore(), BUFFER_BINDINGS, 32},
           DescriptorHeap{instance, scheduler.GetMasterSemaphore(), TEXTURE_BINDINGS<1>},
@@ -690,9 +709,9 @@ void PipelineCache::UseTrivialGeometryShader() {
 }
 
 void PipelineCache::UseFragmentShader(const Pica::RegsInternal& regs,
-                                      const Pica::Shader::UserConfig& user) {
+                                      const Pica::Shader::UserConfig& user, bool host_scissor) {
 
-    auto res = curr_disk_cache->UseFragmentShader(regs, user);
+    auto res = curr_disk_cache->UseFragmentShader(regs, user, host_scissor);
 
     if (res.has_value()) {
         current_shaders[ProgramType::FS] = (*res).second;

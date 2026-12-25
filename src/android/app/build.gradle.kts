@@ -24,6 +24,9 @@ val autoVersion = (((System.currentTimeMillis() / 1000) - 1451606400) / 10).toIn
 val abiFilter = listOf("arm64-v8a")
 val mtkArmv9 = System.getenv("CITRA_MTK_ARMV9") == "1"
 val mtkA720Tune = System.getenv("CITRA_MTK_A720_TUNE") == "1"
+val gpuProfile = System.getenv("CITRA_GPU_PROFILE")
+val arm64Generic = System.getenv("CITRA_ARM64_GENERIC") == "1"
+val effectiveGpuProfile = gpuProfile?.takeIf { it.isNotBlank() } ?: "universal"
 val fastmemEnv = System.getenv("CITRA_FASTMEM")
 val pgoGenerate = System.getenv("CITRA_PGO_GENERATE") == "1"
 val pgoProfile = System.getenv("CITRA_PGO_PROFILE")
@@ -96,12 +99,11 @@ android {
                     "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG",
                     "-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG"
                 )
-                if (mtkArmv9) {
-                    arguments += "-DCITRA_MTK_ARMV9=ON"
-                }
-                if (mtkA720Tune) {
-                    arguments += "-DCITRA_MTK_A720_TUNE=ON"
-                }
+                val cmakeOnOff = { value: Boolean -> if (value) "ON" else "OFF" }
+                arguments += "-DCITRA_MTK_ARMV9=${cmakeOnOff(mtkArmv9)}"
+                arguments += "-DCITRA_MTK_A720_TUNE=${cmakeOnOff(mtkA720Tune)}"
+                arguments += "-DCITRA_ARM64_GENERIC=${cmakeOnOff(arm64Generic)}"
+                arguments += "-DCITRA_GPU_PROFILE=$effectiveGpuProfile"
                 // Fastmem is the default path now; set CITRA_FASTMEM=0 to build without it.
                 if (fastmemEnv == "0") {
                     arguments += "-DCITRA_FASTMEM=OFF"

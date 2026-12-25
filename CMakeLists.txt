@@ -177,6 +177,28 @@ option(CITRA_MTK_ARMV9 "Target ARMv9.2-A with SVE2 for MediaTek Dimensity 9300 a
 # Experimental scheduling-only tuning for out-of-order Dimensity cores. This does not change
 # the ARMv8.2 ISA baseline and is intentionally disabled by default.
 option(CITRA_MTK_A720_TUNE "Tune Android arm64 scheduling for Cortex-A720" OFF)
+# Build a baseline ARMv8.0-A APK instead of requiring ARMv8.2 dotprod/FP16/LSE extensions.
+option(CITRA_ARM64_GENERIC "Use generic ARMv8-A baseline for Android arm64 builds" OFF)
+# GPU capability profile for packaged builds:
+#   universal (default): detect at runtime and use all supported GPU features
+#   legacy: baseline path, no variable-rate shading
+#   modern: capability tier for Mali v11-v13 (pipeline fragment shading rate)
+#   next: newest tier (VRS + newest runtime capabilities such as barycentric)
+set(CITRA_GPU_PROFILE "universal" CACHE STRING "GPU capability profile to build for")
+set_property(CACHE CITRA_GPU_PROFILE PROPERTY STRINGS universal legacy modern next)
+if(CITRA_GPU_PROFILE STREQUAL "legacy")
+    set(CITRA_GPU_TIER_CAP 0)
+elseif(CITRA_GPU_PROFILE STREQUAL "modern")
+    set(CITRA_GPU_TIER_CAP 1)
+elseif(CITRA_GPU_PROFILE STREQUAL "next")
+    set(CITRA_GPU_TIER_CAP 2)
+elseif(CITRA_GPU_PROFILE STREQUAL "universal")
+    set(CITRA_GPU_TIER_CAP 3)
+else()
+    message(FATAL_ERROR "Invalid CITRA_GPU_PROFILE='${CITRA_GPU_PROFILE}' (use universal, legacy, modern, or next)")
+endif()
+add_compile_definitions(CITRA_GPU_TIER_CAP=${CITRA_GPU_TIER_CAP})
+message(STATUS "GPU profile: ${CITRA_GPU_PROFILE} (tier cap ${CITRA_GPU_TIER_CAP})")
 # Dynarmic ARM64 fastmem: map emulated memory into a per-process 4 GiB host view.
 # Enabled by default for the Android arm64 build; can be turned off with CITRA_FASTMEM=0
 # in the Gradle environment or -DCITRA_FASTMEM=OFF in CMake.
@@ -231,6 +253,8 @@ endif()
 if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
     if(CITRA_MTK_ARMV9)
         set(CITRA_ARM64_MARCH "armv9.2-a+sve2+dotprod+fp16+lse")
+    elseif(CITRA_ARM64_GENERIC)
+        set(CITRA_ARM64_MARCH "armv8-a")
     else()
         set(CITRA_ARM64_MARCH "armv8.2-a+dotprod+fp16+lse")
     endif()

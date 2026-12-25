@@ -117,6 +117,9 @@ u64 StaticPipelineInfo::OptimizedHash(const Instance& instance, u64 vertex_progr
     if (!instance.IsExtendedDynamicStateSupported()) {
         info_hash = Common::HashCombine(info_hash, Common::ComputeStructHash64(rasterization),
                                         Common::ComputeStructHash64(depth_stencil));
+    } else {
+        // Rasterization is dynamic state on this device, but the VRS selection is not.
+        info_hash = Common::HashCombine(info_hash, rasterization.fragment_shading_rate.Value());
     }
 
     return info_hash;
@@ -333,7 +336,17 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
         };
     }
 
+    const bool use_vrs =
+        info.state.rasterization.fragment_shading_rate.Value() &&
+        instance.IsFragmentShadingRateSupported();
+    const vk::PipelineFragmentShadingRateStateCreateInfoKHR fragment_shading_rate_state{
+        .fragmentSize = {2, 2},
+        .combinerOps = std::array{vk::FragmentShadingRateCombinerOpKHR::eReplace,
+                                   vk::FragmentShadingRateCombinerOpKHR::eReplace},
+    };
+
     vk::GraphicsPipelineCreateInfo pipeline_info = {
+        .pNext = use_vrs ? &fragment_shading_rate_state : nullptr,
         .stageCount = shader_count,
         .pStages = shader_stages.data(),
         .pVertexInputState = &vertex_input_info,

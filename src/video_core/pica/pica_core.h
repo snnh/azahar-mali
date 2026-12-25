@@ -122,6 +122,10 @@ public:
 
     void ProcessCmdList(PAddr list, u32 size);
 
+    [[nodiscard]] u64 GetRightEyeSkippedDraws() const noexcept {
+        return right_eye_skipped_draws;
+    }
+
     /// Draws to a render target that are not carried out (VideoCore::RightEyeDisabler).
     struct SkippedDraws {
         PAddr color_buffer{};
@@ -171,6 +175,11 @@ private:
     void DrawImmediate();
 
     void DrawArrays(bool is_indexed);
+
+    /// Whether the triangles of the draw about to be carried out cover all of the viewport.
+    /// Only looks at draws of two triangles, whose vertices are shaded here to find out.
+    bool CoversViewport(bool is_indexed, bool* exactly = nullptr,
+                        std::array<u64, 24>* rejects = nullptr);
 
     /// Remembers the render target of a draw and returns whether the draw is skipped.
     bool TrackRightEyeDraw();
@@ -404,6 +413,7 @@ public:
     DelayGenerator delay_generator{};
     bool track_drawn_targets = false;
     SkippedDraws skipped_draws{};
+    u64 right_eye_skipped_draws{};
     std::array<DrawnTarget, 8> drawn_targets{};
     u32 last_drawn_target = 0;
 
@@ -439,6 +449,20 @@ private:
     PrimitiveAssembler primitive_assembler;
     CommandList cmd_list;
     std::unique_ptr<ShaderEngine> shader_engine;
+    /// Interpreter engine for the few vertices of coverage checks: no JIT compilation on the
+    /// emulation/render thread for a shader the game may only use for one quad.
+    std::unique_ptr<ShaderEngine> few_vertices_engine;
+
+    /// Diagnostics for renderpass overwrite load-discard candidates (logged on shutdown).
+    struct OverwriteStats {
+        u64 draws{};
+        u64 candidates{};
+        u64 covered{};
+        u64 exact{};
+        u64 noted_color{};
+        u64 noted_depth{};
+        std::array<u64, 24> rejects{};
+    } overwrite_stats;
 };
 
 #define GPU_REG_INDEX(field_name) (offsetof(Pica::PicaCore::Regs, field_name) / sizeof(u32))

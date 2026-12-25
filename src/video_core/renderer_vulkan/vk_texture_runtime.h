@@ -9,6 +9,7 @@
 #include "video_core/rasterizer_cache/framebuffer_base.h"
 #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
 #include "video_core/rasterizer_cache/surface_base.h"
+#include "video_core/rasterizer_cache/utils.h"
 #include "video_core/renderer_vulkan/vk_blit_helper.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_stream_buffer.h"
@@ -148,6 +149,33 @@ public:
     /// Submits and waits for current GPU work.
     void Finish();
 
+    /// Counters for texture operations that can dominate GPU bandwidth at high resolution.
+    struct Diagnostics {
+        u64 clear_deferred{};
+        u64 clear_transfer{};
+        u64 clear_renderpass{};
+        u64 pending_clear_flushed{};
+        u64 copy_calls{};
+        u64 copy_rects{};
+        u64 copy_bytes{};
+        u64 copy_target_bytes{};
+        u64 blit_calls{};
+        u64 blit_bytes{};
+        u64 blit_target_bytes{};
+        u64 display_copy_calls{};
+        u64 display_copy_bytes{};
+        u64 display_copy_target_bytes{};
+        u64 display_blit_calls{};
+        u64 display_blit_bytes{};
+        u64 display_blit_target_bytes{};
+        u64 blit_scale_calls{};
+        u64 reinterpret_calls{};
+        u64 mipmap_calls{};
+        u64 scale_up_calls{};
+        u64 upload_bytes{};
+        u64 download_bytes{};
+    } diagnostics;
+
     /// Maps an internal staging buffer of the provided size for pixel uploads/downloads
     VideoCore::StagingData FindStaging(u32 size, bool upload);
 
@@ -226,9 +254,10 @@ public:
         return handles[type == Type::Current ? current : type].image;
     }
 
-    /// Returns the image view at index, otherwise the base view
-    vk::ImageView ImageView(ViewType view_type = ViewType::Sample,
-                            Type type = Type::Current) noexcept;
+    /// Returns the image view at index, otherwise the base view. Unless flush_pending is false,
+    /// a deferred full-surface clear is materialized first so the view sees the clear result.
+    vk::ImageView ImageView(ViewType view_type = ViewType::Sample, Type type = Type::Current,
+                            bool flush_pending = true) noexcept;
 
     /// Returns a framebuffer handle for rendering to this surface
     vk::Framebuffer Framebuffer(Type type = Type::Current) noexcept;
@@ -256,10 +285,36 @@ public:
     /// Returns a copy of the upscaled image handle, used for feedback loops.
     vk::ImageView CopyImageView() noexcept;
 
-    /// Returns the framebuffer view of the surface image
+    /// Whether a full-surface clear is pending and will be merged into the next renderpass.
+    bool HasPendingClear() const noexcept {
+        return has_pending_clear;
+    }
+
+    const VideoCore::ClearValue& GetPendingClearValue() const noexcept {
+        return pending_clear_value;
+    }
+
+    /// Marks a pending clear as consumed (it was applied by a renderpass load op).
+    void ConsumePendingClear() noexcept {
+        has_pending_clear = false;
+    }
+
+    /// Discards a pending clear when the surface is recreated or invalidated.
+    void CancelPendingClear() noexcept {
+        has_pending_clear = false;
+    }
+
+    /// Returns the pending clear value in Vulkan form.
+    vk::ClearValue PendingClearValue() const noexcept;
+
+    /// Materializes a pending full-surface clear with a transfer clear before another use.
+    void FlushPendingClear() noexcept;
+
+    /// Returns the framebuffer view of the surface image. This does not materialize a deferred
+    /// clear; framebuffer creation must stay lazy so Draw can apply it as a renderpass load op.
     vk::ImageView FramebufferView() noexcept {
         is_framebuffer = true;
-        return ImageView(ViewType::Mip0);
+        return ImageView(ViewType::Mip0, Type::Current, false);
     }
 
     /// Returns the depth view of the surface image
@@ -360,6 +415,8 @@ public:
     /// True when the multisampled image has unresolved writes not copied to Type::Current.
     bool msaa_resolve_dirty{};
     bool has_image_params{};
+    bool has_pending_clear{};
+    VideoCore::ClearValue pending_clear_value{};
     bool has_storage_usage{};
     bool has_r32_view{};
     bool image_format_list{};
@@ -388,7 +445,13 @@ public:
               other.formats, {VideoCore::PixelFormat::Invalid, VideoCore::PixelFormat::Invalid})),
           width(std::exchange(other.width, 0)), height(std::exchange(other.height, 0)),
           res_scale(std::exchange(other.res_scale, 1)),
-          sample_count(std::exchange(other.sample_count, 1)) {}
+          sample_count(std::exchange(other.sample_count, 1)),
+          color_usage(std::exchange(other.color_usage, {})),
+          depth_usage(std::exchange(other.depth_usage, {})),
+          color_create_flags(std::exchange(other.color_create_flags, {})),
+          depth_create_flags(std::exchange(other.depth_create_flags, {})),
+          color_levels(std::exchange(other.color_levels, 0)),
+          depth_levels(std::exchange(other.depth_levels, 0)) {}
 
     Framebuffer& operator=(Framebuffer&& other) noexcept {
         VideoCore::FramebufferParams::operator=(std::move(other));
@@ -404,6 +467,12 @@ public:
         height = std::exchange(other.height, 0);
         res_scale = std::exchange(other.res_scale, 1);
         sample_count = std::exchange(other.sample_count, 1);
+        color_usage = std::exchange(other.color_usage, {});
+        depth_usage = std::exchange(other.depth_usage, {});
+        color_create_flags = std::exchange(other.color_create_flags, {});
+        depth_create_flags = std::exchange(other.depth_create_flags, {});
+        color_levels = std::exchange(other.color_levels, 0);
+        depth_levels = std::exchange(other.depth_levels, 0);
 
         return *this;
     }
@@ -448,6 +517,30 @@ public:
         return sample_count;
     }
 
+    vk::ImageUsageFlags ColorUsage() const noexcept {
+        return color_usage;
+    }
+
+    vk::ImageUsageFlags DepthUsage() const noexcept {
+        return depth_usage;
+    }
+
+    vk::ImageCreateFlags ColorCreateFlags() const noexcept {
+        return color_create_flags;
+    }
+
+    vk::ImageCreateFlags DepthCreateFlags() const noexcept {
+        return depth_create_flags;
+    }
+
+    u32 ColorLevels() const noexcept {
+        return color_levels;
+    }
+
+    u32 DepthLevels() const noexcept {
+        return depth_levels;
+    }
+
 private:
     const Instance& instance;
     // Color, Depth, ColorMSAA, DepthMSAA
@@ -464,6 +557,12 @@ private:
     u32 height{};
     u32 res_scale{1};
     u8 sample_count{1};
+    vk::ImageUsageFlags color_usage{};
+    vk::ImageUsageFlags depth_usage{};
+    vk::ImageCreateFlags color_create_flags{};
+    vk::ImageCreateFlags depth_create_flags{};
+    u32 color_levels{};
+    u32 depth_levels{};
 };
 
 class Sampler {
@@ -487,10 +586,17 @@ private:
 
 class DebugScope {
 public:
+    /// Returns true when labels are recorded. Callers whose label is expensive to build should
+    /// check this first; the label is only formatted and allocated when it is actually consumed.
+    static bool Enabled(TextureRuntime& runtime) {
+        return runtime.GetInstance().HasDebuggingToolAttached();
+    }
+
     template <typename... T>
     explicit DebugScope(TextureRuntime& runtime, Common::Vec4f color,
                         fmt::format_string<T...> format, T... args)
-        : DebugScope{runtime, color, fmt::format(format, std::forward<T>(args)...)} {}
+        : DebugScope{runtime, color,
+                     Enabled(runtime) ? fmt::format(format, std::move(args)...) : std::string{}} {}
     explicit DebugScope(TextureRuntime& runtime, Common::Vec4f color, std::string_view label);
     ~DebugScope();
 

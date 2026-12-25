@@ -96,6 +96,9 @@ void Swapchain::Create(u32 width_, u32 height_, vk::SurfaceKHR surface_, bool lo
 
     SetupImages();
     RefreshSemaphores();
+    LOG_INFO(Render_Vulkan, "Swapchain: extent={}x{} images={} present_mode={} format={}",
+             extent.width, extent.height, image_count, vk::to_string(present_mode),
+             vk::to_string(surface_format.format));
 }
 
 bool Swapchain::AcquireNextImage() {

@@ -608,6 +608,8 @@ struct Values {
     SwitchableSetting<bool> use_skip_duplicate_frames{false, Keys::use_skip_duplicate_frames};
     SwitchableSetting<bool> shaders_accurate_mul{true, Keys::shaders_accurate_mul};
     SwitchableSetting<bool> shaders_fast_precision{true, Keys::shaders_fast_precision};
+    /// Variable-rate shading (2x2 fragment shading rate) for high-resolution Vulkan targets.
+    SwitchableSetting<bool> fragment_shading_rate{true, Keys::fragment_shading_rate};
 #ifdef ANDROID // TODO: Fuck this -OS
     SwitchableSetting<bool> use_vsync{false, Keys::use_vsync};
 #else
@@ -617,6 +619,9 @@ struct Values {
         true, Keys::use_display_refresh_rate_detection};
     Setting<bool> use_shader_jit{true, Keys::use_shader_jit};
     SwitchableSetting<u32, true> resolution_factor{1, 0, 18, Keys::resolution_factor};
+    /// Bottom screen internal resolution; 0 = adaptive (based on the top screen factor).
+    SwitchableSetting<u32, true> bottom_resolution_factor{0, 0, 18,
+                                                          Keys::bottom_resolution_factor};
     SwitchableSetting<AntiAliasingMethod> antialiasing{AntiAliasingMethod::None, "antialiasing"};
     SwitchableSetting<bool> use_integer_scaling{false, Keys::use_integer_scaling};
     SwitchableSetting<double, true> frame_limit{100, 0, 1000, Keys::frame_limit};

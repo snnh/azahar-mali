@@ -3,8 +3,12 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <mutex>
+#include <numeric>
 #include <utility>
+#include "common/aarch64/cpu_topology.h"
+#include "common/logging/log.h"
 #include "common/microprofile.h"
+#include "common/settings.h"
 #include "common/thread.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -47,17 +51,63 @@ void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf) {
     last = nullptr;
 }
 
-Scheduler::Scheduler(const Instance& instance)
-    : master_semaphore{MakeMasterSemaphore(instance)},
-      command_pool{instance, master_semaphore.get()}, use_worker_thread{true} {
+Scheduler::Scheduler(const Instance& instance_)
+    : instance{instance_}, master_semaphore{MakeMasterSemaphore(instance_)},
+      command_pool{instance_, master_semaphore.get()}, use_worker_thread{true} {
+    if (Settings::values.record_frame_times) {
+        frame_waits = std::make_unique<Core::FrameWaitCounters>();
+    }
+    if (Settings::values.record_frame_times && instance.IsGpuTimestampSupported()) {
+        try {
+            const vk::QueryPoolCreateInfo query_info = {
+                .queryType = vk::QueryType::eTimestamp,
+                .queryCount = kGpuTimestampSlots * 2,
+            };
+            gpu_query_pool = instance.GetDevice().createQueryPool(query_info);
+            gpu_free_slots.resize(kGpuTimestampSlots);
+            std::iota(gpu_free_slots.begin(), gpu_free_slots.end(), 0u);
+            gpu_timing_enabled = true;
+            LOG_INFO(Render_Vulkan,
+                     "GPU timestamp diagnostics: enabled queries={} valid_bits={} period_ns={:.1f}",
+                     kGpuTimestampSlots * 2, instance.GetGpuTimestampValidBits(),
+                     instance.GetGpuTimestampPeriod());
+        } catch (const vk::SystemError& err) {
+            gpu_timing_enabled = false;
+            LOG_WARNING(Render_Vulkan, "GPU timestamp diagnostics disabled: {}", err.what());
+        }
+    } else {
+        LOG_INFO(Render_Vulkan,
+                 "GPU timestamp diagnostics: disabled record_frame_times={} supported={}",
+                 static_cast<bool>(Settings::values.record_frame_times),
+                 instance.IsGpuTimestampSupported());
+    }
     AllocateWorkerCommandBuffers();
     if (use_worker_thread) {
         AcquireNewChunk();
-        worker_thread = std::jthread([this](std::stop_token token) { WorkerThread(token); });
+        worker_thread = std::jthread(
+            [this, use_arm_worker_policy = instance.UseArmWorkerPolicy()](std::stop_token token) {
+                if (use_arm_worker_policy) {
+                    Common::ApplyArmPerformanceAffinity("VulkanWorker");
+                }
+                WorkerThread(token);
+            });
     }
 }
 
-Scheduler::~Scheduler() = default;
+Scheduler::~Scheduler() {
+    if (worker_thread.joinable()) {
+        worker_thread.request_stop();
+        worker_thread.join();
+    }
+    if (gpu_dropped_scopes != 0) {
+        LOG_WARNING(Render_Vulkan, "GPU timestamp diagnostics: dropped scopes={}",
+                    gpu_dropped_scopes);
+    }
+    if (gpu_query_pool) {
+        instance.GetDevice().destroyQueryPool(gpu_query_pool);
+        gpu_query_pool = nullptr;
+    }
+}
 
 void Scheduler::Flush(vk::Semaphore signal, vk::Semaphore wait) {
     // When flushing, we only send data to the worker thread; no waiting is necessary.
@@ -79,6 +129,8 @@ void Scheduler::WaitWorker() {
     MICROPROFILE_SCOPE(Vulkan_WaitForWorker);
     DispatchWork();
 
+    const Core::ScopedFrameWait worker_wait{GetFrameWaits(), Core::FrameWait::Worker};
+
     // Ensure the queue is drained.
     {
         std::unique_lock ql{queue_mutex};
@@ -95,6 +147,9 @@ void Scheduler::Wait(u64 tick) {
         // Make sure we are not waiting for the current tick without signalling
         Flush();
     }
+    Core::FrameWaitCounters* const waits = GetFrameWaits();
+    const Core::ScopedFrameWait tick_wait{waits && !IsFree(tick) ? waits : nullptr,
+                                          Core::FrameWait::Tick};
     master_semaphore->Wait(tick);
 }
 
@@ -209,6 +264,147 @@ void Scheduler::AcquireNewChunk() {
 
     chunk = std::move(chunk_reserve.back());
     chunk_reserve.pop_back();
+}
+
+Core::GpuTimestampToken Scheduler::AllocateGpuScope(Core::GpuStage stage) {
+    if (!gpu_timing_enabled || !gpu_query_pool) {
+        return {};
+    }
+    std::scoped_lock lock{gpu_mutex};
+    if (gpu_free_slots.empty()) {
+        ++gpu_dropped_scopes;
+        return {};
+    }
+    const u32 slot = gpu_free_slots.back();
+    gpu_free_slots.pop_back();
+    auto& info = gpu_slots[slot];
+    info.stage = stage;
+    info.frame_id = gpu_frame_id.load(std::memory_order_relaxed);
+    info.ended = false;
+    info.allocated = true;
+    if (++info.generation == 0) {
+        info.generation = 1;
+    }
+    auto& frame = gpu_frames[info.frame_id];
+    ++frame.in_flight;
+    return Core::GpuTimestampToken{slot, info.generation};
+}
+
+bool Scheduler::MarkGpuScopeEnded(Core::GpuTimestampToken token) {
+    std::scoped_lock lock{gpu_mutex};
+    if (token.slot >= gpu_slots.size()) {
+        return false;
+    }
+    auto& info = gpu_slots[token.slot];
+    if (!info.allocated || info.ended || info.generation != token.generation) {
+        return false;
+    }
+    info.ended = true;
+    return true;
+}
+
+Core::GpuTimestampToken Scheduler::BeginGpuScope(Core::GpuStage stage) {
+    const auto token = AllocateGpuScope(stage);
+    if (!token.Valid()) {
+        return token;
+    }
+    const vk::QueryPool pool = gpu_query_pool;
+    const u32 begin_query = token.slot * 2;
+    Record([pool, begin_query](vk::CommandBuffer cmdbuf) {
+        cmdbuf.resetQueryPool(pool, begin_query, 2);
+        cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, pool, begin_query);
+    });
+    return token;
+}
+
+void Scheduler::EndGpuScope(Core::GpuTimestampToken token) {
+    if (!token.Valid() || !MarkGpuScopeEnded(token)) {
+        return;
+    }
+    const vk::QueryPool pool = gpu_query_pool;
+    const u32 end_query = token.slot * 2 + 1;
+    Record([pool, end_query](vk::CommandBuffer cmdbuf) {
+        cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, pool, end_query);
+    });
+}
+
+void Scheduler::RecordGpuScopeBegin(vk::CommandBuffer cmdbuf, Core::GpuTimestampToken token) const {
+    if (!token.Valid() || !gpu_query_pool) {
+        return;
+    }
+    const u32 begin_query = token.slot * 2;
+    cmdbuf.resetQueryPool(gpu_query_pool, begin_query, 2);
+    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, gpu_query_pool, begin_query);
+}
+
+void Scheduler::RecordGpuScopeEnd(vk::CommandBuffer cmdbuf, Core::GpuTimestampToken token) {
+    if (!token.Valid() || !MarkGpuScopeEnded(token)) {
+        return;
+    }
+    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, gpu_query_pool,
+                          token.slot * 2 + 1);
+}
+
+void Scheduler::MarkGpuFrameComplete(u64 frame_id) {
+    if (!gpu_timing_enabled) {
+        return;
+    }
+    std::scoped_lock lock{gpu_mutex};
+    gpu_frames[frame_id].complete = true;
+}
+
+void Scheduler::CollectGpuFrames(std::vector<std::pair<u64, Core::GpuFrameSample>>& out) {
+    out.clear();
+    if (!gpu_timing_enabled || !gpu_query_pool) {
+        return;
+    }
+
+    std::scoped_lock lock{gpu_mutex};
+    const vk::Device device = instance.GetDevice();
+    const f64 period_ns = instance.GetGpuTimestampPeriod();
+    for (u32 slot = 0; slot < gpu_slots.size(); ++slot) {
+        auto& info = gpu_slots[slot];
+        if (!info.allocated || !info.ended) {
+            continue;
+        }
+        std::array<u64, 4> results{};
+        const u32 begin_query = slot * 2;
+        const vk::Result result = device.getQueryPoolResults(
+            gpu_query_pool, begin_query, 2, sizeof(results), results.data(),
+            sizeof(u64) * 2,
+            vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+        if (result == vk::Result::eNotReady) {
+            if (results[1] == 0 || results[3] == 0) {
+                continue;
+            }
+        } else if (result != vk::Result::eSuccess) {
+            continue;
+        }
+        const u64 begin = results[0];
+        const u64 end = results[2];
+        const u64 elapsed_ns = end >= begin
+                                   ? Core::GpuTimestampTicksToNanoseconds(end - begin, period_ns)
+                                   : 0;
+        const auto frame_it = gpu_frames.find(info.frame_id);
+        if (frame_it != gpu_frames.end()) {
+            Core::AddGpuStageDuration(frame_it->second.sample, info.stage, elapsed_ns);
+            if (frame_it->second.in_flight != 0) {
+                --frame_it->second.in_flight;
+            }
+        }
+        info.allocated = false;
+        info.ended = false;
+        gpu_free_slots.push_back(slot);
+    }
+
+    for (auto it = gpu_frames.begin(); it != gpu_frames.end();) {
+        if (it->second.complete && it->second.in_flight == 0) {
+            out.emplace_back(it->first, it->second.sample);
+            it = gpu_frames.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 } // namespace Vulkan

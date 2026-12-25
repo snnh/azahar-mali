@@ -6,6 +6,7 @@
 #include <cstring>
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/optimization_flags.h>
+#include "common/arch.h"
 #include "common/assert.h"
 #include "common/microprofile.h"
 #include "core/arm/dynarmic/arm_dynarmic.h"
@@ -170,6 +171,20 @@ public:
         return Core::TicksForInstruction(is_thumb, instruction);
     }
 
+#if defined(DYNARMIC_A32_BLOCK_TIMING) && CITRA_ARCH(arm64)
+    // Block compilation timing (opt-in). Look up perf_stats dynamically because MakeJit() can
+    // run before System::perf_stats is constructed, so its raw pointer must not be cached.
+    bool IsBlockTimingEnabled() const noexcept override {
+        return parent.system.perf_stats && parent.system.perf_stats->IsJitRecording();
+    }
+
+    void OnBlockCompiled(std::uint64_t elapsed_ns) noexcept override {
+        if (parent.system.perf_stats) {
+            parent.system.perf_stats->RecordJitBlock(elapsed_ns);
+        }
+    }
+#endif
+
     ARM_Dynarmic& parent;
     Kernel::SVCContext svc_context;
     Memory::MemorySystem& memory;
@@ -195,6 +210,13 @@ void ARM_Dynarmic::Run() {
         return;
     }
 
+#if defined(DYNARMIC_A32_BLOCK_TIMING) && CITRA_ARCH(arm64)
+    // Mark the session as JIT-recording even if no block is ever compiled.
+    if (system.perf_stats) {
+        system.perf_stats->EnableJitRecording();
+    }
+#endif
+
     jit->Run();
 }
 
@@ -202,6 +224,12 @@ void ARM_Dynarmic::Step() {
     if (break_flag) [[unlikely]] {
         return;
     }
+
+#if defined(DYNARMIC_A32_BLOCK_TIMING) && CITRA_ARCH(arm64)
+    if (system.perf_stats) {
+        system.perf_stats->EnableJitRecording();
+    }
+#endif
 
     jit->Step();
 }
@@ -338,6 +366,18 @@ void ARM_Dynarmic::SetPageTable(const std::shared_ptr<Memory::PageTable>& page_t
     ThreadContext ctx{};
     if (jit) {
         SaveContext(ctx);
+        jit = nullptr;
+    }
+
+    // A page table that is no longer referenced by any process only lives in this map.
+    // Drop its JIT (and its 4 GiB fastmem view) so repeated process/title switches do not
+    // accumulate stale page tables across the emulation session.
+    for (auto it = jits.begin(); it != jits.end();) {
+        if (it->first != current_page_table && it->first.use_count() == 1) {
+            it = jits.erase(it);
+        } else {
+            ++it;
+        }
     }
 
     auto iter = jits.find(current_page_table);

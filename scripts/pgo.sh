@@ -213,6 +213,7 @@ cmd_merge() {
 cmd_use() {
     local profile="${PROFILE_FILE:-${WORK_DIR}/merged.profdata}"
     [[ -f "${profile}" ]] || die "merged profile not found: ${profile}"
+    profile="$(realpath "${profile}")"
     echo "[pgo] building release APK with profile: ${profile}"
     CITRA_PGO_PROFILE="${profile}" run_gradle :app:assembleVanillaRelease
     local apk
